@@ -1,0 +1,718 @@
+import importlib
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import zipfile
+from difflib import SequenceMatcher
+from statistics import median
+from typing import Dict, List, Optional, Tuple
+
+from napi.encoding import decode_subs
+from napi.media_tools import find_executable
+
+log = logging.getLogger(__name__)
+TIMESTAMP_PATTERN = re.compile(
+    r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*" r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})"
+)
+MIN_SYNC_SCALE = 0.95
+MAX_SYNC_SCALE = 1.05
+START_MATCH_TOLERANCE_SECONDS = 2.5
+
+
+class Cue:
+    def __init__(self, start: float, end: float, text: str) -> None:
+        self.start = start
+        self.end = end
+        self.text = text
+
+
+def _timestamp_seconds(value: str) -> float:
+    value = value.replace(",", ".")
+    parts = value.split(":")
+    if len(parts) == 2:
+        hours_text = "0"
+        minutes, seconds = parts
+    else:
+        hours_text, minutes, seconds = parts
+    return int(hours_text) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _format_timestamp(value: float) -> str:
+    milliseconds = max(0, int(round(value * 1000)))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, milliseconds = divmod(remainder, 1000)
+    return "{:02d}:{:02d}:{:02d},{:03d}".format(hours, minutes, seconds, milliseconds)
+
+
+def parse_subtitles(content: str) -> List[Cue]:
+    cues = []
+    lines = content.lstrip("\ufeff").splitlines()
+    index = 0
+    while index < len(lines):
+        match = TIMESTAMP_PATTERN.search(lines[index])
+        if match is None:
+            index += 1
+            continue
+        start = _timestamp_seconds(match.group("start"))
+        end = _timestamp_seconds(match.group("end"))
+        text = []
+        index += 1
+        while index < len(lines) and lines[index].strip():
+            text.append(lines[index].strip())
+            index += 1
+        cues.append(Cue(start, end, "\n".join(text)))
+    return cues
+
+
+def _normalized_words(text: str) -> List[str]:
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.findall(r"\w+", text.casefold())
+
+
+def _match_start_times(
+    reference_times: List[float], candidate_times: List[float], scale: float, offset: float
+) -> List[Tuple[float, float]]:
+    matches = []
+    reference_index = 0
+    candidate_index = 0
+    while reference_index < len(reference_times) and candidate_index < len(candidate_times):
+        candidate_time = scale * candidate_times[candidate_index] + offset
+        reference_time = reference_times[reference_index]
+        difference = candidate_time - reference_time
+        if abs(difference) <= START_MATCH_TOLERANCE_SECONDS:
+            matches.append((candidate_times[candidate_index], reference_time))
+            reference_index += 1
+            candidate_index += 1
+        elif difference < 0:
+            candidate_index += 1
+        else:
+            reference_index += 1
+    return matches
+
+
+def _fit_transform(anchors: List[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    candidate_mean = sum(pair[0] for pair in anchors) / len(anchors)
+    reference_mean = sum(pair[1] for pair in anchors) / len(anchors)
+    variance = sum((pair[0] - candidate_mean) ** 2 for pair in anchors)
+    if not variance:
+        return None
+    scale = (
+        sum(
+            (candidate_time - candidate_mean) * (reference_time - reference_mean)
+            for candidate_time, reference_time in anchors
+        )
+        / variance
+    )
+    if not MIN_SYNC_SCALE <= scale <= MAX_SYNC_SCALE:
+        return None
+    return scale, reference_mean - scale * candidate_mean
+
+
+def _estimate_start_transform(reference: List[Cue], candidate: List[Cue]) -> Optional[Tuple[float, float, int]]:
+    reference_times = sorted(cue.start for cue in reference)
+    candidate_times = sorted(cue.start for cue in candidate)
+    if min(len(reference_times), len(candidate_times)) < 3:
+        return None
+
+    quantiles = [index / 20 for index in range(1, 20)]
+    reference_quantiles = [reference_times[round(q * (len(reference_times) - 1))] for q in quantiles]
+    candidate_quantiles = [candidate_times[round(q * (len(candidate_times) - 1))] for q in quantiles]
+    minimum_matches = min(len(reference_times), max(3, int(min(len(reference_times), len(candidate_times)) * 0.1)))
+    best = None
+
+    for scale_step in range(201):
+        scale = MIN_SYNC_SCALE + scale_step * 0.0005
+        offset = median(
+            reference_time - scale * candidate_time
+            for candidate_time, reference_time in zip(candidate_quantiles, reference_quantiles)
+        )
+        anchors = _match_start_times(reference_times, candidate_times, scale, offset)
+        if len(anchors) < minimum_matches:
+            continue
+        errors = [abs(reference_time - (scale * candidate_time + offset)) for candidate_time, reference_time in anchors]
+        score = (len(anchors), -median(errors), -abs(scale - 1.0))
+        if best is None or score > best[0]:
+            best = (score, scale, offset)
+
+    if best is None:
+        return None
+
+    scale, offset = best[1], best[2]
+    identity_anchors = _match_start_times(reference_times, candidate_times, 1.0, 0.0)
+    best_anchors = _match_start_times(reference_times, candidate_times, scale, offset)
+    identity_error = (
+        median(abs(reference_time - candidate_time) for candidate_time, reference_time in identity_anchors)
+        if identity_anchors
+        else float("inf")
+    )
+    best_error = median(
+        abs(reference_time - (scale * candidate_time + offset)) for candidate_time, reference_time in best_anchors
+    )
+    minimum_gain = max(3, int(min(len(reference_times), len(candidate_times)) * 0.02))
+    if len(best_anchors) < len(identity_anchors) + minimum_gain and identity_error - best_error < 0.75:
+        return None
+
+    anchors = []
+    for _ in range(4):
+        anchors = _match_start_times(reference_times, candidate_times, scale, offset)
+        if len(anchors) < minimum_matches:
+            return None
+        fitted = _fit_transform(anchors)
+        if fitted is None:
+            return None
+        scale, offset = fitted
+        residuals = [reference_time - (scale * candidate_time + offset) for candidate_time, reference_time in anchors]
+        residual_center = median(residuals)
+        median_deviation = median(abs(residual - residual_center) for residual in residuals)
+        cutoff = min(START_MATCH_TOLERANCE_SECONDS, max(0.5, 3 * 1.4826 * median_deviation))
+        anchors = [pair for pair, residual in zip(anchors, residuals) if abs(residual - residual_center) <= cutoff]
+        if len(anchors) < minimum_matches:
+            return None
+        fitted = _fit_transform(anchors)
+        if fitted is None:
+            return None
+        scale, offset = fitted
+
+    final_anchors = _match_start_times(reference_times, candidate_times, scale, offset)
+    if len(final_anchors) < minimum_matches:
+        return None
+    return scale, offset, len(final_anchors)
+
+
+def _estimate_text_transform(reference: List[Cue], candidate: List[Cue]) -> Optional[Tuple[float, float, int]]:
+    reference_text = [(word, index) for index, cue in enumerate(reference) for word in _normalized_words(cue.text)]
+    candidate_text = [(word, index) for index, cue in enumerate(candidate) for word in _normalized_words(cue.text)]
+    matcher = SequenceMatcher(
+        None,
+        [word for word, _ in reference_text],
+        [word for word, _ in candidate_text],
+        autojunk=False,
+    )
+    anchors = []
+    matched_cue_pairs = set()
+    last_candidate_index = -1
+    last_reference_index = -1
+    for block in matcher.get_matching_blocks():
+        if block.size < 2:
+            continue
+        for match_offset in range(block.size):
+            candidate_index = candidate_text[block.b + match_offset][1]
+            reference_index = reference_text[block.a + match_offset][1]
+            if candidate_index > last_candidate_index and reference_index > last_reference_index:
+                anchors.append((candidate[candidate_index].start, reference[reference_index].start))
+                matched_cue_pairs.add((candidate_index, reference_index))
+                last_candidate_index = candidate_index
+                last_reference_index = reference_index
+
+    if len(anchors) >= 3:
+        candidate_mean = sum(pair[0] for pair in anchors) / len(anchors)
+        reference_mean = sum(pair[1] for pair in anchors) / len(anchors)
+        variance = sum((pair[0] - candidate_mean) ** 2 for pair in anchors)
+        if variance:
+            scale = sum((pair[0] - candidate_mean) * (pair[1] - reference_mean) for pair in anchors) / variance
+            if MIN_SYNC_SCALE <= scale <= MAX_SYNC_SCALE:
+                offset = reference_mean - scale * candidate_mean
+                return scale, offset, len(matched_cue_pairs)
+
+    return None
+
+
+def _estimate_transform(reference: List[Cue], candidate: List[Cue]) -> Optional[Tuple[float, float, int]]:
+    return _estimate_text_transform(reference, candidate) or _estimate_start_transform(reference, candidate)
+
+
+class _SingleSentenceBoundary:
+    def split_sentences(self, text: str) -> List[str]:
+        return [text] if text.strip() else []
+
+
+def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
+    try:
+        package = importlib.import_module("argostranslate.package")
+        translate = importlib.import_module("argostranslate.translate")
+        requests = importlib.import_module("requests")
+    except ImportError as error:
+        log.warning("Local Polish-to-English translation is unavailable: %s", error)
+        return None
+
+    request_error = requests.exceptions.RequestException
+    try:
+        languages = translate.get_installed_languages()
+        source_language = next((language for language in languages if language.code == "pl"), None)
+        target_language = next((language for language in languages if language.code == "en"), None)
+        translator = (
+            source_language.get_translation(target_language)
+            if source_language is not None and target_language is not None
+            else None
+        )
+        if translator is None:
+            model = next(
+                (item for item in package.get_available_packages() if item.from_code == "pl" and item.to_code == "en"),
+                None,
+            )
+            if model is None:
+                log.warning("No local Polish-to-English translation model is available")
+                return None
+            log.debug("Downloading the local Polish-to-English translation model")
+            package.install_from_path(model.download())
+            languages = translate.get_installed_languages()
+            source_language = next((language for language in languages if language.code == "pl"), None)
+            target_language = next((language for language in languages if language.code == "en"), None)
+            translator = (
+                source_language.get_translation(target_language)
+                if source_language is not None and target_language is not None
+                else None
+            )
+        if translator is None:
+            log.warning("The local Polish-to-English translation model could not be initialized")
+            return None
+
+        underlying = translator
+        while getattr(underlying, "underlying", None) is not None:
+            underlying = underlying.underlying
+        if not hasattr(underlying, "sentencizer"):
+            log.warning("The local translation model has an unsupported sentence segmenter")
+            return None
+        underlying.sentencizer = _SingleSentenceBoundary()
+
+        argos_logger = logging.getLogger("argostranslate.utils")
+        previous_log_level = argos_logger.level
+        argos_logger.setLevel(logging.WARNING)
+        cache = {}
+        translated = []
+        try:
+            for cue in candidate:
+                text = re.sub(r"<[^>]+>", " ", cue.text)
+                text = " ".join(text.split())
+                pieces = [piece.strip() for piece in re.split(r"(?<=[.!?])\s+", text) if piece.strip()]
+                translated_text = []
+                for piece in pieces:
+                    if piece not in cache:
+                        cache[piece] = translator.translate(piece)
+                    translated_text.append(cache[piece])
+                translated.append(Cue(cue.start, cue.end, " ".join(translated_text)))
+        finally:
+            argos_logger.setLevel(previous_log_level)
+        return translated
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, request_error) as error:
+        log.warning("Local Polish-to-English translation failed: %s", error)
+        return None
+
+
+def _read_ocr_reference(movie_path: str, translated_candidate: List[Cue]) -> Optional[Tuple[str, str]]:
+    ffprobe = find_executable("ffprobe")
+    ffmpeg = find_executable("ffmpeg")
+    pgsrip = find_executable("pgsrip")
+    if ffprobe is None or ffmpeg is None or pgsrip is None:
+        log.warning("PGS OCR needs ffprobe, ffmpeg, and pgsrip; skipping OCR-based synchronization")
+        return None
+
+    try:
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=index,codec_name:stream_tags=language,title",
+                "-of",
+                "json",
+                movie_path,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        streams = json.loads(probe.stdout).get("streams", [])
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        log.warning("Could not inspect embedded image subtitles for OCR: %s", error)
+        return None
+
+    for stream in streams:
+        if stream.get("codec_name") != "hdmv_pgs_subtitle" or stream.get("index") is None:
+            continue
+        stream_index = stream["index"]
+        description = "embedded: OCR stream {}".format(stream_index)
+        with tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-") as temporary_directory:
+            sup_path = os.path.join(temporary_directory, "stream-{}.en.sup".format(stream_index))
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-v",
+                        "error",
+                        "-i",
+                        movie_path,
+                        "-map",
+                        "0:{}".format(stream_index),
+                        "-c:s",
+                        "copy",
+                        "-f",
+                        "sup",
+                        sup_path,
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=600,
+                )
+                subprocess.run(
+                    [
+                        pgsrip,
+                        "rip",
+                        "--language",
+                        "en",
+                        "--engine",
+                        "rapidocr",
+                        "--workers",
+                        "2",
+                        "--no-post-processor",
+                        sup_path,
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=600,
+                )
+                srt_path = os.path.splitext(sup_path)[0] + ".srt"
+                with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
+                    text = subtitle_file.read()
+            except (OSError, subprocess.SubprocessError) as error:
+                log.warning("Could not OCR embedded subtitle stream %s: %s", stream_index, error)
+                continue
+
+        ocr_cues = parse_subtitles(text)
+        transform = _estimate_text_transform(ocr_cues, translated_candidate)
+        minimum_matches = max(3, int(min(len(ocr_cues), len(translated_candidate)) * 0.05))
+        if transform is None or transform[2] < minimum_matches:
+            log.debug("OCR text from stream %s did not match enough translated subtitle cues", stream_index)
+            continue
+        log.debug(
+            "OCR matched %s translated subtitle cues against embedded stream %s",
+            transform[2],
+            stream_index,
+        )
+        return description, text
+
+    log.warning("OCR found no embedded subtitle track matching the downloaded Polish subtitles")
+    return None
+
+
+def _render_subtitles(cues: List[Cue], scale: float, offset: float) -> str:
+    rendered = []
+    for index, cue in enumerate(cues, 1):
+        start = max(0.0, scale * cue.start + offset)
+        end = max(start, scale * cue.end + offset)
+        rendered.append(
+            "{}\n{} --> {}\n{}".format(
+                index,
+                _format_timestamp(start),
+                _format_timestamp(end),
+                cue.text,
+            )
+        )
+    return "\n\n".join(rendered) + "\n"
+
+
+def _read_sidecar(movie_path: str) -> List[Tuple[str, str]]:
+    sidecar = os.path.splitext(movie_path)[0] + ".srt"
+    if not os.path.isfile(sidecar):
+        return []
+    with open(sidecar, "rb") as subtitle_file:
+        _, text = decode_subs(subtitle_file.read())
+    return [(sidecar, text)]
+
+
+def _read_subtitle_frame_starts(ffprobe: str, movie_path: str, stream_index: int) -> List[float]:
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                str(stream_index),
+                "-show_frames",
+                "-show_entries",
+                "frame=pts_time,num_rects",
+                "-of",
+                "json",
+                movie_path,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except subprocess.CalledProcessError as error:
+        log.warning("Could not read embedded subtitle timestamps: %s", error.stderr.strip())
+        return []
+
+    try:
+        frames = json.loads(result.stdout).get("frames", [])
+    except ValueError:
+        log.warning("ffprobe returned invalid subtitle frame data")
+        return []
+
+    timestamps = []
+    for frame in frames:
+        try:
+            timestamp = float(frame["pts_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            if int(frame.get("num_rects", 1)) == 0:
+                continue
+        except (TypeError, ValueError):
+            pass
+        timestamps.append(timestamp)
+    return timestamps
+
+
+def _render_subtitle_frame_starts(timestamps: List[float]) -> str:
+    lines: List[str] = []
+    for index, timestamp in enumerate(sorted(set(timestamps)), 1):
+        formatted = _format_timestamp(timestamp)
+        lines.extend((str(index), "{} --> {}".format(formatted, formatted), ""))
+    return "\n".join(lines)
+
+
+def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
+    ffprobe = find_executable("ffprobe")
+    if ffprobe is None:
+        log.warning("ffprobe is not available; cannot inspect embedded subtitles")
+        return []
+    try:
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=index:stream_tags=language,title",
+                "-of",
+                "json",
+                movie_path,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except subprocess.CalledProcessError as error:
+        log.warning("Could not inspect embedded subtitles: %s", error.stderr.strip())
+        return []
+
+    try:
+        streams = json.loads(probe.stdout).get("streams", [])
+    except ValueError:
+        log.warning("ffprobe returned invalid subtitle stream data")
+        return []
+
+    if not streams:
+        return []
+    ffmpeg = find_executable("ffmpeg")
+    if ffmpeg is None:
+        log.warning("ffmpeg is not available; cannot extract embedded subtitles")
+        return []
+    subtitles = []
+    frame_timestamps: Dict[int, List[float]] = {}
+    for stream in streams:
+        stream_index = stream.get("index")
+        if stream_index is None:
+            continue
+        tags = stream.get("tags", {})
+        description = tags.get("title") or tags.get("language") or "stream {}".format(stream_index)
+        try:
+            extracted = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    movie_path,
+                    "-map",
+                    "0:{}".format(stream_index),
+                    "-f",
+                    "srt",
+                    "pipe:1",
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as error:
+            if stream_index not in frame_timestamps:
+                frame_timestamps[stream_index] = _read_subtitle_frame_starts(ffprobe, movie_path, stream_index)
+            times = frame_timestamps[stream_index]
+            if times:
+                log.debug("Using embedded image subtitle start times for %s", description)
+                subtitles.append(
+                    ("{} (image subtitle start times)".format(description), _render_subtitle_frame_starts(times))
+                )
+            else:
+                log.warning(
+                    "Could not extract embedded subtitle %s: %s",
+                    description,
+                    error.stderr.decode(errors="replace").strip(),
+                )
+            continue
+        text = extracted.stdout.decode("utf-8", errors="replace")
+        if text.strip():
+            subtitles.append((str(description), text))
+    return subtitles
+
+
+def read_reference_subtitles(movie_path: str) -> List[Tuple[str, str]]:
+    embedded = [("embedded: {}".format(name), text) for name, text in _read_embedded(movie_path)]
+    return embedded + _read_sidecar(movie_path)
+
+
+def append_signature(subtitle_path: str, signature: str) -> bool:
+    if not signature.strip():
+        raise ValueError("Subtitle signature cannot be empty")
+    with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+        content = subtitle_file.read()
+    cues = parse_subtitles(content)
+    if not cues:
+        raise ValueError("Cannot append a signature to a subtitle with no recognizable SRT cues")
+    last_cue = max(cues, key=lambda cue: cue.end)
+    if last_cue.text == signature:
+        return False
+    signature_start = last_cue.end + 3
+    cues.append(Cue(signature_start, signature_start + 5, signature))
+    with open(subtitle_path, "w", encoding="utf-8", newline="\n") as subtitle_file:
+        subtitle_file.write(_render_subtitles(cues, 1.0, 0.0))
+    return True
+
+
+def synchronize_subtitle_file(
+    subtitle_path: str,
+    references: List[Tuple[str, str]],
+    movie_path: Optional[str] = None,
+    language: str = "pol",
+) -> bool:
+    if language not in ("pol", "eng"):
+        raise ValueError("Unsupported subtitle language: {}".format(language))
+    with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+        candidate_text = subtitle_file.read()
+    candidate = parse_subtitles(candidate_text)
+    if not candidate:
+        log.warning("Downloaded subtitle has no recognizable SRT cues; skipping synchronization")
+        return False
+
+    working_translated_candidate = None
+    if movie_path and any("image subtitle start times" in name for name, _ in references):
+        working_translated_candidate = candidate if language == "eng" else _translate_polish_candidate(candidate)
+        if working_translated_candidate is not None:
+            ocr_reference = _read_ocr_reference(movie_path, working_translated_candidate)
+            if ocr_reference is not None:
+                references = references + [ocr_reference]
+
+    parsed_references = [(name, parse_subtitles(reference_text)) for name, reference_text in references]
+    parsed_references = [(name, reference) for name, reference in parsed_references if reference]
+    working_candidate = candidate
+    total_scale = 1.0
+    total_offset = 0.0
+    last_alignment: Optional[Tuple[str, List[Cue]]] = None
+    last_match_count = 0
+
+    for _ in range(8):
+        transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        ocr_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        embedded_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        other_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        for name, reference in parsed_references:
+            is_ocr_reference = name.startswith("embedded: OCR ")
+            alignment_candidate = (
+                working_translated_candidate
+                if is_ocr_reference and working_translated_candidate is not None
+                else working_candidate
+            )
+            transform = (
+                _estimate_text_transform(reference, alignment_candidate)
+                if is_ocr_reference
+                else _estimate_transform(reference, working_candidate)
+            )
+            if transform is not None:
+                reference_size = min(len(reference), len(alignment_candidate))
+                required_fraction = 0.05 if is_ocr_reference else 0.1
+                required_matches = min(reference_size, max(3, int(reference_size * required_fraction)))
+                result = (transform[2], name, transform[0], transform[1], reference)
+                if is_ocr_reference and transform[2] >= required_matches:
+                    ocr_transforms.append(result)
+                elif name.startswith("embedded: ") and transform[2] >= required_matches:
+                    embedded_transforms.append(result)
+                else:
+                    other_transforms.append(result)
+        transforms = (
+            ocr_transforms
+            or embedded_transforms
+            or (other_transforms if total_scale == 1.0 and total_offset == 0.0 else [])
+        )
+        if not transforms:
+            break
+
+        last_match_count, name, scale, offset, reference = max(transforms, key=lambda value: value[0])
+        last_alignment = (name, reference)
+        if abs(scale - 1.0) < 0.0001 and abs(offset) < 0.25:
+            break
+
+        working_candidate = [
+            Cue(scale * cue.start + offset, scale * cue.end + offset, cue.text) for cue in working_candidate
+        ]
+        if working_translated_candidate is not None:
+            working_translated_candidate = [
+                Cue(scale * cue.start + offset, scale * cue.end + offset, cue.text)
+                for cue in working_translated_candidate
+            ]
+        total_scale = scale * total_scale
+        total_offset = scale * total_offset + offset
+
+    if last_alignment is None:
+        log.warning("Could not align downloaded subtitles with the original timestamps")
+        return False
+
+    name, reference = last_alignment
+    if abs(total_scale - 1.0) < 0.001 and abs(total_offset) < 1.0:
+        log.debug(
+            "Downloaded subtitle timestamps already match %s (scale %.5f, offset %.2f seconds, %d alignment matches)",
+            name,
+            total_scale,
+            total_offset,
+            last_match_count,
+        )
+        return False
+
+    matched_starts = _match_start_times(
+        [cue.start for cue in reference],
+        [cue.start for cue in working_candidate],
+        1.0,
+        0.0,
+    )
+    with open(subtitle_path, "w", encoding="utf-8", newline="\n") as subtitle_file:
+        subtitle_file.write(_render_subtitles(candidate, total_scale, total_offset))
+    log.debug(
+        "Synchronized subtitle to %s (scale %.5f, offset %.2f seconds, %d alignment matches, %d matched starts; "
+        "%d candidate and %d reference starts unmatched)",
+        name,
+        total_scale,
+        total_offset,
+        last_match_count,
+        len(matched_starts),
+        len(working_candidate) - len(matched_starts),
+        len(reference) - len(matched_starts),
+    )
+    return True

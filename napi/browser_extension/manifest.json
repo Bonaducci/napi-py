@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "napi-py browser bridge",
+  "version": "1.0.0",
+  "description": "Connects napi-py to Napiprojekt pages opened in your browser.",
+  "permissions": ["nativeMessaging", "scripting", "tabs"],
+  "host_permissions": [
+    "https://www.napiprojekt.pl/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.napiprojekt.pl/*", "http://127.0.0.1/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

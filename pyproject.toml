@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "napi-py"
 version = "1.2.4"
-description = "CLI tool for downloading subtitles from napiprojekt.pl"
+description = "CLI tool for downloading and synchronizing Polish subtitles from Napiprojekt"
 authors = ["emkor93 <emkor93@gmail.com>"]
 license = "GPL-3.0 License"
 readme = "README.md"
@@ -9,19 +9,29 @@ homepage = "https://github.com/emkor/napi-py"
 repository = "https://github.com/emkor/napi-py"
 keywords = ["napiprojekt", "subs", "subtitles", "movie", "film"]
 packages = [{ include = "napi" }]
+include = [{ path = "napi/browser_extension/*", format = ["sdist", "wheel"] }]
 
 [tool.poetry.dependencies]
 python = "^3.7"
-pylzma = "^0.5.0"
+pylzma = "^0.6.1"
 chardet = "^5.2.0"
+playwright = { version = ">=1.40,<2.0", optional = true, python = ">=3.9" }
 
 [tool.poetry.dev-dependencies]
-mypy = "^1.4.0"
+mypy = [
+    { version = "^1.4.0", python = ">=3.7,<3.12" },
+    { version = "^1.11.0", python = ">=3.12" },
+]
 pytest = "^7.4.4"
 black = "^22.3.0"
 
+[tool.poetry.extras]
+browser = ["playwright"]
+
 [tool.poetry.scripts]
 napi-py = 'napi.main:cli_main'
+napi-py-browser-host = 'napi.browser_install:cli_main'
+napi-py-native-host = 'napi.native_host:main'
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]

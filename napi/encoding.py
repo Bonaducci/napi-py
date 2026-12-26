@@ -1,4 +1,3 @@
-import locale
 from typing import Optional, Tuple
 
 import chardet
@@ -59,5 +58,4 @@ def decode_subs(subtitles_binary: bytes, use_enc: Optional[str] = None) -> Tuple
 
 
 def encode_subs(subs: str) -> Tuple[str, bytes]:
-    target_encoding = locale.getpreferredencoding()
-    return target_encoding, subs.encode(target_encoding)
+    return "UTF-8", subs.encode("utf-8")
