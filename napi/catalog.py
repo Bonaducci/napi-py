@@ -368,7 +368,7 @@ def get_video_frame_rate(movie_path: str) -> float:
         try:
             numerator, denominator = value.split("/", 1)
             frame_rate = float(numerator) / float(denominator)
-        except (ValueError, ZeroDivisionError):
+        except ValueError, ZeroDivisionError:
             continue
         if frame_rate > 0:
             return frame_rate

@@ -483,12 +483,12 @@ def _read_subtitle_frame_starts(ffprobe: str, movie_path: str, stream_index: int
     for frame in frames:
         try:
             timestamp = float(frame["pts_time"])
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
         try:
             if int(frame.get("num_rects", 1)) == 0:
                 continue
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             pass
         timestamps.append(timestamp)
     return timestamps

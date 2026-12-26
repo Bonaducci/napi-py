@@ -85,7 +85,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return
         try:
             result = json.loads(self.rfile.read(content_length).decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except UnicodeDecodeError, ValueError:
             self._send_json(400, {"error": "invalid JSON"})
             return
         if not isinstance(result, dict) or not isinstance(result.get("request_id"), str):

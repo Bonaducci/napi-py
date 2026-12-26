@@ -2,6 +2,8 @@
 .idea/
 
 .venv/
+.pdm-python
+.python-version
 .tox/
 .mypy_cache/
 .pytest_cache/

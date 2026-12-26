@@ -1,31 +1,33 @@
 test: lint unit-test acceptance-test
 all: clean test build
 
-POETRY = poetry
+PDM = pdm
 
 clean:
 	@echo "---- Doing cleanup ----"
 	@rm -rf .mypy_cache .pytest_cache dist
 
-install:
-	@echo "---- Installing package ---- "
-	@$(POETRY) install
+configure:
+	@echo "---- Syncing project, development, OCR, and translation dependencies ----"
+	@$(PDM) sync --dev -G ocr
+
+install: configure
 
 lint:
 	@echo "---- Running type check and linter ---- "
-	@$(POETRY) run mypy napi
-	@$(POETRY) run black napi
+	@$(PDM) run mypy napi
+	@$(PDM) run black --check napi
 
 unit-test:
 	@echo "---- Running unit tests ---- "
-	@$(POETRY) run pytest -ra -vv test/unit
+	@$(PDM) run pytest -ra -vv test/unit
 
 acceptance-test:
 	@echo "---- Running acceptance tests ---- "
-	@$(POETRY) run pytest -ra -vv test/acceptance
+	@$(PDM) run pytest -ra -vv test/acceptance
 
 build:
 	@echo "---- Build distributable ---- "
-	@$(POETRY) build
+	@$(PDM) build
 
-.PHONY: all config test build clean setup install lint ut at
+.PHONY: all configure config test build clean setup install lint ut at
