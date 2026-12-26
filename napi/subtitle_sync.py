@@ -7,11 +7,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from statistics import median
 from threading import Lock
 from typing import Dict, Iterator, List, Optional, Tuple
 
+from napi.catalog import parse_video_name
 from napi.encoding import decode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
@@ -19,7 +21,6 @@ from napi.media_tools import find_executable
 log = logging.getLogger(__name__)
 _translation_lock = Lock()
 _media_extraction_lock = Lock()
-_ocr_lock = Lock()
 TIMESTAMP_PATTERN = re.compile(
     r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*" r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})"
 )
@@ -27,6 +28,19 @@ MIN_SYNC_SCALE = 0.95
 MAX_SYNC_SCALE = 1.05
 START_MATCH_TOLERANCE_SECONDS = 2.5
 BITMAP_SUBTITLE_CODECS = {"dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle", "xsub"}
+
+
+def _video_label(movie_path: str) -> str:
+    title, _, season, episode, year = parse_video_name(movie_path)
+    if season is not None and episode is not None:
+        return "{} S{:02d}E{:02d}".format(title, season, episode).strip()
+    if year is not None:
+        return "{} {}".format(title, year).strip()
+    return title or os.path.splitext(os.path.basename(movie_path))[0]
+
+
+def _video_log_prefix(movie_path: Optional[str]) -> str:
+    return "{} | ".format(_video_label(movie_path)) if movie_path else ""
 
 
 class Cue:
@@ -330,32 +344,43 @@ def _ocr_worker_count(concurrent_jobs: int) -> int:
     return max(1, min(50, cpu_count // max(1, concurrent_jobs)))
 
 
-def _pgsrip_python() -> str:
+@dataclass
+class OcrTrackBatch:
+    directory: tempfile.TemporaryDirectory[str]
+    sup_paths: Dict[int, str]
+
+    def cleanup(self) -> None:
+        self.directory.cleanup()
+
+
+def _pgsrip_python(movie_path: Optional[str] = None) -> str:
     marker_path = os.path.join(sys.prefix, "napi-pgsrip-python.txt")
+    prefix = _video_log_prefix(movie_path)
     try:
         with open(marker_path, "r", encoding="utf-8") as marker_file:
             gpu_python = marker_file.read().strip()
     except FileNotFoundError:
         return sys.executable
     except OSError as error:
-        log.warning("Could not read the configured GPU OCR environment: %s", error)
+        log.warning("%sCould not read the configured GPU OCR environment: %s", prefix, error)
         return sys.executable
 
     if gpu_python and os.path.isfile(gpu_python):
-        log.log(PROGRESS_LEVEL, "Using DirectML GPU environment for PGS OCR")
+        log.log(PROGRESS_LEVEL, "%sUsing DirectML GPU environment for PGS OCR", prefix)
         return gpu_python
 
-    log.warning("Configured GPU OCR interpreter is unavailable; using the current Python environment")
+    log.warning("%sConfigured GPU OCR interpreter is unavailable; using the current Python environment", prefix)
     return sys.executable
 
 
-def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tuple[int, str]]:
+def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
+    prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
     ffmpeg = find_executable("ffmpeg")
     pgsrip = find_executable("pgsrip")
     if ffprobe is None or ffmpeg is None or pgsrip is None:
-        log.warning("PGS OCR needs ffprobe, ffmpeg, and pgsrip; skipping OCR-based synchronization")
-        return
+        log.warning("%sPGS OCR needs ffprobe, ffmpeg, and pgsrip; skipping OCR-based synchronization", prefix)
+        return None
 
     with _media_extraction_lock:
         try:
@@ -379,111 +404,176 @@ def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tupl
             )
             streams = json.loads(probe.stdout).get("streams", [])
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            log.warning("Could not inspect embedded image subtitles for OCR: %s", error)
-            return
+            log.warning("%sCould not inspect embedded image subtitles for OCR: %s", prefix, error)
+            return None
 
     pgs_streams = [
         stream
         for stream in streams
         if stream.get("codec_name") == "hdmv_pgs_subtitle" and stream.get("index") is not None
     ]
-    pgsrip_python = _pgsrip_python() if pgs_streams else sys.executable
+    if not pgs_streams:
+        return None
+
+    temporary_directory = tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-")
+    try:
+        sup_paths = {
+            stream["index"]: os.path.join(temporary_directory.name, "stream-{}.en.sup".format(stream["index"]))
+            for stream in pgs_streams
+        }
+        extraction_command = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-v", "error", "-i", movie_path]
+        for stream_index, sup_path in sup_paths.items():
+            extraction_command.extend(["-map", "0:{}".format(stream_index), "-c:s", "copy", "-f", "sup", sup_path])
+        try:
+            with _media_extraction_lock:
+                subprocess.run(
+                    extraction_command,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=600,
+                )
+        except (OSError, subprocess.SubprocessError) as error:
+            log.debug("%sCould not extract all PGS streams together; retrying individually: %s", prefix, error)
+            for stream_index, sup_path in sup_paths.items():
+                try:
+                    with _media_extraction_lock:
+                        subprocess.run(
+                            [
+                                ffmpeg,
+                                "-y",
+                                "-nostdin",
+                                "-hide_banner",
+                                "-v",
+                                "error",
+                                "-i",
+                                movie_path,
+                                "-map",
+                                "0:{}".format(stream_index),
+                                "-c:s",
+                                "copy",
+                                "-f",
+                                "sup",
+                                sup_path,
+                            ],
+                            check=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            timeout=600,
+                        )
+                except (OSError, subprocess.SubprocessError) as stream_error:
+                    log.debug(
+                        "%sCould not extract embedded subtitle stream %s: %s",
+                        prefix,
+                        stream_index,
+                        stream_error,
+                    )
+        return OcrTrackBatch(temporary_directory, sup_paths)
+    except BaseException:
+        temporary_directory.cleanup()
+        raise
+
+
+def _iter_ocr_references(
+    movie_path: str, concurrent_jobs: int, extracted_tracks: OcrTrackBatch
+) -> Iterator[Tuple[int, str]]:
+    prefix = _video_log_prefix(movie_path)
+    pgsrip_python = _pgsrip_python(movie_path)
     successful = 0
-    for stream in pgs_streams:
-        stream_index = stream["index"]
-        with tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-") as temporary_directory:
-            sup_path = os.path.join(temporary_directory, "stream-{}.en.sup".format(stream_index))
-            try:
-                with _media_extraction_lock:
-                    subprocess.run(
-                        [
-                            ffmpeg,
-                            "-nostdin",
-                            "-hide_banner",
-                            "-v",
-                            "error",
-                            "-i",
-                            movie_path,
-                            "-map",
-                            "0:{}".format(stream_index),
-                            "-c:s",
-                            "copy",
-                            "-f",
-                            "sup",
-                            sup_path,
-                        ],
-                        check=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=600,
-                    )
-                with _ocr_lock:
-                    subprocess.run(
-                        [
-                            pgsrip_python,
-                            "-m",
-                            "napi.pgsrip_runner",
-                            "rip",
-                            "--language",
-                            "en",
-                            "--workers",
-                            str(_ocr_worker_count(concurrent_jobs)),
-                            "--engine",
-                            "rapidocr",
-                            "--no-post-processor",
-                            sup_path,
-                        ],
-                        check=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=600,
-                    )
-                srt_path = os.path.splitext(sup_path)[0] + ".srt"
-                with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
-                    text = subtitle_file.read()
-            except (OSError, subprocess.SubprocessError) as error:
-                log.debug("Could not OCR embedded subtitle stream %s: %s", stream_index, error)
-                continue
+    for stream_index, sup_path in extracted_tracks.sup_paths.items():
+        try:
+            subprocess.run(
+                [
+                    pgsrip_python,
+                    "-m",
+                    "napi.pgsrip_runner",
+                    "rip",
+                    "--language",
+                    "en",
+                    "--workers",
+                    str(_ocr_worker_count(concurrent_jobs)),
+                    "--engine",
+                    "rapidocr",
+                    "--no-post-processor",
+                    sup_path,
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=600,
+            )
+            srt_path = os.path.splitext(sup_path)[0] + ".srt"
+            with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
+                text = subtitle_file.read()
+        except (OSError, subprocess.SubprocessError) as error:
+            log.debug("%sCould not OCR embedded subtitle stream %s: %s", prefix, stream_index, error)
+            continue
 
         if parse_subtitles(text):
             successful += 1
             yield stream_index, text
-    if pgs_streams:
-        log.log(PROGRESS_LEVEL, "OCR succeeded for %s/%s embedded PGS subtitle tracks", successful, len(pgs_streams))
+    log.log(
+        PROGRESS_LEVEL,
+        "%sOCR succeeded for %s/%s embedded PGS subtitle tracks",
+        prefix,
+        successful,
+        len(extracted_tracks.sup_paths),
+    )
 
 
-def read_ocr_references(movie_path: str, concurrent_jobs: int = 1) -> List[Tuple[str, str]]:
-    return [
-        ("embedded: OCR stream {}".format(stream_index), text)
-        for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs)
-    ]
+def read_ocr_references(
+    movie_path: str,
+    concurrent_jobs: int = 1,
+    extracted_tracks: Optional[OcrTrackBatch] = None,
+) -> List[Tuple[str, str]]:
+    owns_tracks = extracted_tracks is None
+    extracted_tracks = extracted_tracks or extract_ocr_tracks(movie_path)
+    if extracted_tracks is None:
+        return []
+    try:
+        return [
+            ("embedded: OCR stream {}".format(stream_index), text)
+            for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs, extracted_tracks)
+        ]
+    finally:
+        if owns_tracks:
+            extracted_tracks.cleanup()
 
 
 def _read_ocr_reference(
     movie_path: str, translated_candidate: List[Cue], concurrent_jobs: int = 1
 ) -> Optional[Tuple[str, str]]:
-    for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs):
-        ocr_cues = parse_subtitles(text)
-        transform = _estimate_text_transform(ocr_cues, translated_candidate)
-        minimum_matches = max(3, int(min(len(ocr_cues), len(translated_candidate)) * 0.05))
-        if transform is None or transform[2] < minimum_matches:
+    prefix = _video_log_prefix(movie_path)
+    extracted_tracks = extract_ocr_tracks(movie_path)
+    if extracted_tracks is None:
+        return None
+    try:
+        for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs, extracted_tracks):
+            ocr_cues = parse_subtitles(text)
+            transform = _estimate_text_transform(ocr_cues, translated_candidate)
+            minimum_matches = max(3, int(min(len(ocr_cues), len(translated_candidate)) * 0.05))
+            if transform is None or transform[2] < minimum_matches:
+                log.log(
+                    PROGRESS_LEVEL,
+                    "%sOCR text from stream %s did not match enough translated subtitle cues",
+                    prefix,
+                    stream_index,
+                )
+                continue
+            description = "embedded: OCR stream {}".format(stream_index)
             log.log(
                 PROGRESS_LEVEL,
-                "OCR text from stream %s did not match enough translated subtitle cues",
+                "%sOCR matched %s translated subtitle cues against embedded stream %s",
+                prefix,
+                transform[2],
                 stream_index,
             )
-            continue
-        description = "embedded: OCR stream {}".format(stream_index)
-        log.log(
-            PROGRESS_LEVEL,
-            "OCR matched %s translated subtitle cues against embedded stream %s",
-            transform[2],
-            stream_index,
-        )
-        return description, text
+            return description, text
 
-    log.warning("OCR found no embedded subtitle track matching the downloaded Polish subtitles")
-    return None
+        log.warning("%sOCR found no embedded subtitle track matching the downloaded Polish subtitles", prefix)
+        return None
+    finally:
+        extracted_tracks.cleanup()
 
 
 def _render_subtitles(cues: List[Cue], scale: float, offset: float) -> str:
@@ -512,6 +602,7 @@ def _read_sidecar(movie_path: str) -> List[Tuple[str, str]]:
 
 
 def _read_subtitle_frame_starts(ffprobe: str, movie_path: str, stream_index: int) -> List[float]:
+    prefix = _video_log_prefix(movie_path)
     try:
         result = subprocess.run(
             [
@@ -533,13 +624,13 @@ def _read_subtitle_frame_starts(ffprobe: str, movie_path: str, stream_index: int
             universal_newlines=True,
         )
     except subprocess.CalledProcessError as error:
-        log.warning("Could not read embedded subtitle timestamps: %s", error.stderr.strip())
+        log.warning("%sCould not read embedded subtitle timestamps: %s", prefix, error.stderr.strip())
         return []
 
     try:
         frames = json.loads(result.stdout).get("frames", [])
     except ValueError:
-        log.warning("ffprobe returned invalid subtitle frame data")
+        log.warning("%sffprobe returned invalid subtitle frame data", prefix)
         return []
 
     timestamps = []
@@ -565,10 +656,86 @@ def _render_subtitle_frame_starts(timestamps: List[float]) -> str:
     return "\n".join(lines)
 
 
+def _extract_text_subtitles(
+    ffmpeg: str,
+    movie_path: str,
+    streams: List[Dict[str, object]],
+    prefix: str,
+) -> Tuple[Dict[int, str], Dict[int, str]]:
+    stream_indices: List[int] = []
+    for stream in streams:
+        stream_index = stream.get("index")
+        if isinstance(stream_index, int):
+            stream_indices.append(stream_index)
+    if not stream_indices:
+        return {}, {}
+
+    def error_message(error: Exception) -> str:
+        stderr = getattr(error, "stderr", None)
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace").strip()
+        return stderr or str(error)
+
+    def extract_one(stream_index: int) -> str:
+        result = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                movie_path,
+                "-map",
+                "0:{}".format(stream_index),
+                "-f",
+                "srt",
+                "pipe:1",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return result.stdout.decode("utf-8", errors="replace")
+
+    with tempfile.TemporaryDirectory(prefix="napi-embedded-subs-") as temporary_directory:
+        subtitle_paths = {
+            stream_index: os.path.join(temporary_directory, "stream-{}.srt".format(stream_index))
+            for stream_index in stream_indices
+        }
+        command = [ffmpeg, "-y", "-nostdin", "-v", "error", "-i", movie_path]
+        for stream_index, subtitle_path in subtitle_paths.items():
+            command.extend(["-map", "0:{}".format(stream_index), "-f", "srt", subtitle_path])
+
+        subtitles: Dict[int, str] = {}
+        errors: Dict[int, str] = {}
+        try:
+            subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except (OSError, subprocess.SubprocessError) as error:
+            log.debug("%sCould not extract text subtitle streams together; retrying individually: %s", prefix, error)
+            for stream_index in stream_indices:
+                try:
+                    subtitles[stream_index] = extract_one(stream_index)
+                except (OSError, subprocess.SubprocessError) as stream_error:
+                    errors[stream_index] = error_message(stream_error)
+        else:
+            for stream_index, subtitle_path in subtitle_paths.items():
+                try:
+                    with open(subtitle_path, "rb") as subtitle_file:
+                        subtitles[stream_index] = subtitle_file.read().decode("utf-8", errors="replace")
+                except OSError:
+                    try:
+                        subtitles[stream_index] = extract_one(stream_index)
+                    except (OSError, subprocess.SubprocessError) as stream_error:
+                        errors[stream_index] = error_message(stream_error)
+
+    return subtitles, errors
+
+
 def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
+    prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
     if ffprobe is None:
-        log.warning("ffprobe is not available; cannot inspect embedded subtitles")
+        log.warning("%sffprobe is not available; cannot inspect embedded subtitles", prefix)
         return []
     try:
         probe = subprocess.run(
@@ -590,23 +757,25 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
             universal_newlines=True,
         )
     except subprocess.CalledProcessError as error:
-        log.warning("Could not inspect embedded subtitles: %s", error.stderr.strip())
+        log.warning("%sCould not inspect embedded subtitles: %s", prefix, error.stderr.strip())
         return []
 
     try:
         streams = json.loads(probe.stdout).get("streams", [])
     except ValueError:
-        log.warning("ffprobe returned invalid subtitle stream data")
+        log.warning("%sffprobe returned invalid subtitle stream data", prefix)
         return []
 
     if not streams:
         return []
     ffmpeg = find_executable("ffmpeg")
     if ffmpeg is None:
-        log.warning("ffmpeg is not available; cannot extract embedded subtitles")
+        log.warning("%sffmpeg is not available; cannot extract embedded subtitles", prefix)
         return []
     subtitles = []
     frame_timestamps: Dict[int, List[float]] = {}
+    text_streams = [stream for stream in streams if stream.get("codec_name") not in BITMAP_SUBTITLE_CODECS]
+    text_subtitles, text_errors = _extract_text_subtitles(ffmpeg, movie_path, text_streams, prefix)
     for stream in streams:
         stream_index = stream.get("index")
         if stream_index is None:
@@ -617,49 +786,41 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
             frame_timestamps[stream_index] = _read_subtitle_frame_starts(ffprobe, movie_path, stream_index)
             times = frame_timestamps[stream_index]
             if times:
-                log.log(PROGRESS_LEVEL, "Using embedded image subtitle start times for %s", description)
+                log.log(
+                    PROGRESS_LEVEL,
+                    "%sUsing embedded image subtitle start times for %s",
+                    prefix,
+                    description,
+                )
                 subtitles.append(
                     ("{} (image subtitle start times)".format(description), _render_subtitle_frame_starts(times))
                 )
             else:
-                log.warning("Could not read timestamps for embedded image subtitle %s", description)
+                log.warning("%sCould not read timestamps for embedded image subtitle %s", prefix, description)
             continue
-        try:
-            extracted = subprocess.run(
-                [
-                    ffmpeg,
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-i",
-                    movie_path,
-                    "-map",
-                    "0:{}".format(stream_index),
-                    "-f",
-                    "srt",
-                    "pipe:1",
-                ],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as error:
+        text = text_subtitles.get(stream_index)
+        if text is None:
             if stream_index not in frame_timestamps:
                 frame_timestamps[stream_index] = _read_subtitle_frame_starts(ffprobe, movie_path, stream_index)
             times = frame_timestamps[stream_index]
             if times:
-                log.log(PROGRESS_LEVEL, "Using embedded image subtitle start times for %s", description)
+                log.log(
+                    PROGRESS_LEVEL,
+                    "%sUsing embedded image subtitle start times for %s",
+                    prefix,
+                    description,
+                )
                 subtitles.append(
                     ("{} (image subtitle start times)".format(description), _render_subtitle_frame_starts(times))
                 )
             else:
                 log.warning(
-                    "Could not extract embedded subtitle %s: %s",
+                    "%sCould not extract embedded subtitle %s: %s",
+                    prefix,
                     description,
-                    error.stderr.decode(errors="replace").strip(),
+                    text_errors.get(stream_index, "no subtitle text was extracted"),
                 )
             continue
-        text = extracted.stdout.decode("utf-8", errors="replace")
         if text.strip():
             subtitles.append((str(description), text))
     return subtitles
@@ -697,13 +858,14 @@ def synchronize_subtitle_file(
     ocr_concurrency: int = 1,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
 ) -> bool:
+    prefix = _video_log_prefix(movie_path)
     if language not in ("pol", "eng"):
         raise ValueError("Unsupported subtitle language: {}".format(language))
     with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
         candidate_text = subtitle_file.read()
     candidate = parse_subtitles(candidate_text)
     if not candidate:
-        log.warning("Downloaded subtitle has no recognizable SRT cues; skipping synchronization")
+        log.warning("%sDownloaded subtitle has no recognizable SRT cues; skipping synchronization", prefix)
         return False
 
     working_translated_candidate = None
@@ -778,14 +940,16 @@ def synchronize_subtitle_file(
         total_offset = scale * total_offset + offset
 
     if last_alignment is None:
-        log.warning("Could not align downloaded subtitles with the original timestamps")
+        log.warning("%sCould not align downloaded subtitles with the original timestamps", prefix)
         return False
 
     name, reference = last_alignment
     if abs(total_scale - 1.0) < 0.001 and abs(total_offset) < 1.0:
         log.log(
             PROGRESS_LEVEL,
-            "Downloaded subtitle timestamps already match %s (scale %.5f, offset %.2f seconds, %d alignment matches)",
+            "%sDownloaded subtitle timestamps already match %s "
+            "(scale %.5f, offset %.2f seconds, %d alignment matches)",
+            prefix,
             name,
             total_scale,
             total_offset,
@@ -803,8 +967,9 @@ def synchronize_subtitle_file(
         subtitle_file.write(_render_subtitles(candidate, total_scale, total_offset))
     log.log(
         PROGRESS_LEVEL,
-        "Synchronized subtitle to %s (scale %.5f, offset %.2f seconds, %d alignment matches, %d matched starts; "
+        "%sSynchronized subtitle to %s (scale %.5f, offset %.2f seconds, %d alignment matches, %d matched starts; "
         "%d candidate and %d reference starts unmatched)",
+        prefix,
         name,
         total_scale,
         total_offset,

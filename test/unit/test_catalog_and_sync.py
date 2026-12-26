@@ -19,9 +19,7 @@ def _catalog_row(movie_hash, duration, downloads):
       <td><p>released</p><p>size</p><p>unused</p><p>{}</p></td>
       <td><span>{} downloads</span><a class="tableA" href="napiprojekt:{}">Download</a></td>
     </tr>
-    """.format(
-        duration, downloads, movie_hash
-    )
+    """.format(duration, downloads, movie_hash)
 
 
 def test_catalog_candidates_include_duration_and_download_count():
@@ -57,9 +55,7 @@ def test_catalog_candidates_parse_downloads_from_unlabeled_final_cell():
       <td><p>2010-09-30</p></td>
       <td><p>69158</p></td>
     </tr>
-    """.format(
-        "a" * 32
-    )
+    """.format("a" * 32)
 
     candidates = _catalog_candidates(html)
 
@@ -252,8 +248,7 @@ Closing line
 def test_sync_matches_split_and_merged_cues_by_words():
     from napi.subtitle_sync import _estimate_transform
 
-    reference = parse_subtitles(
-        """1
+    reference = parse_subtitles("""1
 00:00:10,000 --> 00:00:11,000
 This is an opening line
 
@@ -268,10 +263,8 @@ Second line
 4
 00:00:40,000 --> 00:00:41,000
 This is the end
-"""
-    )
-    candidate = parse_subtitles(
-        """1
+""")
+    candidate = parse_subtitles("""1
 00:00:15,000 --> 00:00:17,000
 This is an opening line Name stays
 
@@ -290,8 +283,7 @@ line
 5
 00:00:45,000 --> 00:00:46,000
 This is the end
-"""
-    )
+""")
 
     transform = _estimate_transform(reference, candidate)
 
@@ -345,6 +337,7 @@ def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeyp
     import logging
 
     import napi.subtitle_sync as sync
+    from napi.logging_utils import PROGRESS_LEVEL
 
     def fake_run(command, **kwargs):
         if "-show_frames" in command:
@@ -365,7 +358,7 @@ def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeyp
                                     "index": 11,
                                     "codec_name": "hdmv_pgs_subtitle",
                                     "tags": {"language": "eng"},
-                                }
+                                },
                             ]
                         }
                     )
@@ -375,12 +368,63 @@ def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeyp
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
     monkeypatch.setattr(sync.subprocess, "run", fake_run)
-    caplog.set_level(logging.WARNING)
+    caplog.set_level(PROGRESS_LEVEL, logger="napi.subtitle_sync")
 
-    references = read_reference_subtitles("video.mkv")
+    references = read_reference_subtitles("Boardwalk.Empire.S01E01.1080p.mkv")
 
     assert references[0][0] == "embedded: eng (image subtitle start times)"
+    assert any(
+        record.message == "Boardwalk Empire S01E01 | Using embedded image subtitle start times for eng"
+        for record in caplog.records
+    )
     assert "Could not extract embedded subtitle" not in caplog.text
+
+
+def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp_path):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    extraction_commands = []
+
+    def fake_run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return type(
+                "Result",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "streams": [
+                                {"index": 2, "codec_name": "subrip", "tags": {"language": "eng"}},
+                                {"index": 3, "codec_name": "ass", "tags": {"title": "commentary"}},
+                            ]
+                        }
+                    )
+                },
+            )()
+
+        assert command[0] == "ffmpeg"
+        extraction_commands.append(command)
+        texts = {2: "English cue", 3: "Commentary cue"}
+        for index, argument in enumerate(command):
+            if argument == "-map":
+                stream_index = int(command[index + 1].split(":")[1])
+                with open(command[index + 4], "w", encoding="utf-8", newline="\n") as subtitle_file:
+                    subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\n{}\n".format(texts[stream_index]))
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    references = sync.read_reference_subtitles(str(tmp_path / "video.mkv"))
+
+    assert references == [
+        ("embedded: eng", "1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n"),
+        ("embedded: commentary", "1\n00:00:01,000 --> 00:00:02,000\nCommentary cue\n"),
+    ]
+    assert len(extraction_commands) == 1
+    assert extraction_commands[0].count("-map") == 2
 
 
 def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
@@ -390,6 +434,8 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
 
     import napi.subtitle_sync as sync
     from napi.logging_utils import PROGRESS_LEVEL
+
+    extraction_commands = []
 
     def fake_run(command, **kwargs):
         if command[0] == "ffprobe":
@@ -408,6 +454,7 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
                 },
             )()
         if command[0] == "ffmpeg":
+            extraction_commands.append(command)
             return type("Result", (), {"stdout": b""})()
         if command[1:3] == ["-m", "napi.pgsrip_runner"] and command[-1].endswith("stream-2.en.sup"):
             raise subprocess.CalledProcessError(1, command, stderr=b"unreadable track")
@@ -424,12 +471,30 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
     references = sync.read_ocr_references("video.mkv")
 
     assert references == [("embedded: OCR stream 3", "1\n00:00:01,000 --> 00:00:02,000\nSubtitle text\n")]
+    assert len(extraction_commands) == 1
+    assert extraction_commands[0].count("-map") == 2
     assert any(record.levelno == logging.DEBUG and "stream 2" in record.message for record in caplog.records)
     assert not any(record.levelno == logging.WARNING and "stream 2" in record.message for record in caplog.records)
     assert any(
-        record.levelno == PROGRESS_LEVEL and record.message == "OCR succeeded for 1/2 embedded PGS subtitle tracks"
+        record.levelno == PROGRESS_LEVEL
+        and record.message == "video | OCR succeeded for 1/2 embedded PGS subtitle tracks"
         for record in caplog.records
     )
+
+
+def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    def fake_run(command, **kwargs):
+        assert command[0] == "ffprobe"
+        return type("Result", (), {"stdout": json.dumps({"streams": []})})()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    assert sync.read_ocr_references("video.mkv") == []
 
 
 def test_pgsrip_uses_configured_gpu_environment(monkeypatch, tmp_path):
@@ -817,10 +882,13 @@ def test_main_uses_language_matched_source_subtitle_without_downloading(tmp_path
 
 def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_videos(tmp_path, monkeypatch, caplog):
     import argparse
+    from concurrent.futures import ThreadPoolExecutor
     import logging
     from threading import Barrier
 
     import napi.main as cli
+
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
 
     folder = tmp_path / "season"
     nested = folder / "disc"
@@ -916,6 +984,8 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
 
     import napi.main as cli
 
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+
     movie_path = tmp_path / "Episode.mkv"
     movie_path.touch()
     download_started = Event()
@@ -929,12 +999,19 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
         assert allow_download_to_finish.wait(5)
         download_finished.set()
 
-    def fake_ocr(_movie_path, concurrent_jobs):
-        assert concurrent_jobs == 1
+    def fake_ocr(_movie_path, concurrent_jobs, _extracted_tracks):
+        assert concurrent_jobs == cli.MAX_PARALLEL_OCR_JOBS
         assert download_started.wait(5)
         assert not download_finished.is_set()
         ocr_finished.set()
         return [("embedded: OCR stream 2", "ocr cues")]
+
+    class FakeOcrTracks:
+        def cleanup(self):
+            pass
+
+    def fake_extract(_movie_path):
+        return FakeOcrTracks()
 
     def fake_sync(_subtitle_path, _references, **kwargs):
         assert download_finished.is_set()
@@ -942,21 +1019,25 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
         assert kwargs["ocr_references"] == [("embedded: OCR stream 2", "ocr cues")]
         return True
 
-    monkeypatch.setattr(cli, "_parse_args", lambda: argparse.Namespace(
-        movie_path=str(tmp_path),
-        target=None,
-        hash=None,
-        from_enc=None,
-        catalog_url=None,
-        browser_catalog=False,
-        no_sync=False,
-        signature=None,
-        subdir=False,
-        suffix=None,
-        src=None,
-        lang="pol",
-        debug=False,
-    ))
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(tmp_path),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            browser_catalog=False,
+            no_sync=False,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
     monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path)])
     monkeypatch.setattr(cli, "main", fake_main)
     monkeypatch.setattr(
@@ -964,6 +1045,7 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
         "read_reference_subtitles",
         lambda _: [("embedded: image subtitle start times", "image cues")],
     )
+    monkeypatch.setattr(cli, "extract_ocr_tracks", fake_extract)
     monkeypatch.setattr(cli, "read_ocr_references", fake_ocr)
     monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
 
@@ -977,6 +1059,186 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
             result.result(timeout=5)
 
     assert exit_info.value.code == cli.EXIT_CODE_OK
+
+
+def test_cli_batch_runs_two_ocr_jobs_in_parallel(tmp_path, monkeypatch):
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    import napi.main as cli
+
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+
+    movie_paths = [tmp_path / "Episode1.mkv", tmp_path / "Episode2.mkv"]
+    for movie_path in movie_paths:
+        movie_path.touch()
+        movie_path.with_suffix(".srt").touch()
+
+    both_ocr_started = Event()
+    active_lock = Lock()
+    active_ocr_jobs = 0
+    maximum_active_ocr_jobs = 0
+
+    class FakeOcrTracks:
+        def cleanup(self):
+            pass
+
+    def fake_ocr(movie_path, concurrent_jobs, _extracted_tracks):
+        nonlocal active_ocr_jobs, maximum_active_ocr_jobs
+        assert concurrent_jobs == 2
+        with active_lock:
+            active_ocr_jobs += 1
+            maximum_active_ocr_jobs = max(maximum_active_ocr_jobs, active_ocr_jobs)
+            if active_ocr_jobs == 2:
+                both_ocr_started.set()
+        assert both_ocr_started.wait(5), "Both OCR jobs should run at the same time"
+        with active_lock:
+            active_ocr_jobs -= 1
+        return [("embedded: OCR stream 2", movie_path)]
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(tmp_path),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            browser_catalog=False,
+            no_sync=False,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path) for movie_path in movie_paths])
+    monkeypatch.setattr(
+        cli,
+        "read_reference_subtitles",
+        lambda _: [("embedded: image subtitle start times", "image cues")],
+    )
+    monkeypatch.setattr(cli, "extract_ocr_tracks", lambda _: FakeOcrTracks())
+    monkeypatch.setattr(cli, "read_ocr_references", fake_ocr)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: True)
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert maximum_active_ocr_jobs == 2
+
+
+def test_cli_batch_runs_synchronization_jobs_in_parallel(tmp_path, monkeypatch):
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    import napi.main as cli
+
+    movie_paths = [tmp_path / "Episode1.mkv", tmp_path / "Episode2.mkv"]
+    for movie_path in movie_paths:
+        movie_path.touch()
+        movie_path.with_suffix(".srt").write_text("subtitle", encoding="utf-8")
+
+    both_syncs_started = Event()
+    active_lock = Lock()
+    active_sync_jobs = 0
+    maximum_active_sync_jobs = 0
+
+    def fake_sync(*_args, **_kwargs):
+        nonlocal active_sync_jobs, maximum_active_sync_jobs
+        with active_lock:
+            active_sync_jobs += 1
+            maximum_active_sync_jobs = max(maximum_active_sync_jobs, active_sync_jobs)
+            if active_sync_jobs == 2:
+                both_syncs_started.set()
+        assert both_syncs_started.wait(5), "Two synchronization jobs should run at the same time"
+        with active_lock:
+            active_sync_jobs -= 1
+        return True
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(tmp_path),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            browser_catalog=False,
+            no_sync=False,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path) for movie_path in movie_paths])
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [("embedded: text stream", "reference cues")])
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert maximum_active_sync_jobs == 2
+
+
+def test_cli_batch_synchronizes_with_process_workers(tmp_path, monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    movie_paths = [tmp_path / "Episode1.mkv", tmp_path / "Episode2.mkv"]
+    reference = "\n\n".join(
+        "{}\n00:00:{:02d},000 --> 00:00:{:02d},500\nCue {}".format(index, index * 10, index * 10 + 1, index)
+        for index in range(1, 9)
+    )
+    candidate = "\n\n".join(
+        "{}\n00:00:{:02d},000 --> 00:00:{:02d},500\nCue {}".format(index, index * 10 + 5, index * 10 + 6, index)
+        for index in range(1, 9)
+    )
+    for movie_path in movie_paths:
+        movie_path.touch()
+        movie_path.with_suffix(".srt").write_text(candidate, encoding="utf-8")
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(tmp_path),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            browser_catalog=False,
+            no_sync=False,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path) for movie_path in movie_paths])
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [("embedded: text stream", reference)])
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    for movie_path in movie_paths:
+        assert "00:00:10,000 --> 00:00:11,500" in movie_path.with_suffix(".srt").read_text(encoding="utf-8")
 
 
 def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeypatch):
@@ -1120,8 +1382,7 @@ Charlie.
 00:00:45,000 --> 00:00:46,000
 Załaduj.
 """
-    translated_candidate = parse_subtitles(
-        """1
+    translated_candidate = parse_subtitles("""1
 00:00:15,000 --> 00:00:16,000
 Hurry up.
 
@@ -1136,8 +1397,7 @@ Charlie.
 4
 00:00:45,000 --> 00:00:46,000
 Load it up.
-"""
-    )
+""")
     ocr_reference = """1
 00:00:10,000 --> 00:00:11,000
 Hurry up.

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import traceback
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass
 from os import path
@@ -27,7 +27,9 @@ from napi.logging_utils import PROGRESS_LEVEL
 from napi.store_subs import get_target_path_for_subtitle
 from napi.subtitle_format import convert_subtitle_to_srt, is_microdvd_subtitle, normalize_legacy_italics
 from napi.subtitle_sync import (
+    OcrTrackBatch,
     append_signature,
+    extract_ocr_tracks,
     read_ocr_references,
     read_reference_subtitles,
     synchronize_subtitle_file,
@@ -39,6 +41,9 @@ EXIT_CODE_NO_SUCH_MOVIE = 2
 EXIT_SUBS_NOT_FOUND = 4
 EXIT_CODE_FAILED = 5
 MAX_PARALLEL_DOWNLOADS = 2
+MAX_PARALLEL_OCR_JOBS = 2
+MAX_PARALLEL_SYNCHRONIZATION_JOBS = 4
+MAX_OCR_PIPELINE_JOBS = MAX_PARALLEL_OCR_JOBS + 1
 VIDEO_EXTENSIONS = {
     ".3gp",
     ".avi",
@@ -489,6 +494,9 @@ class _BatchPipelineJob:
     download_code: Optional[int] = None
     references: Optional[List[Tuple[str, str]]] = None
     ocr_references: Optional[List[Tuple[str, str]]] = None
+    ocr_tracks: Optional[OcrTrackBatch] = None
+    ocr_required: bool = False
+    ocr_extraction_scheduled: bool = False
     reference_failed: bool = False
     sync_scheduled: bool = False
 
@@ -533,114 +541,160 @@ def _process_batch_pipeline(
     exit_code = EXIT_CODE_OK
     jobs: List[_BatchPipelineJob] = []
     active: Dict[Future, Tuple[_BatchPipelineJob, str]] = {}
+    synchronization_workers = min(MAX_PARALLEL_SYNCHRONIZATION_JOBS, max(1, len(video_jobs)))
+    synchronization_executor: Executor
+    if synchronization_workers > 1 and not args.no_sync and args.target is None:
+        synchronization_executor = ProcessPoolExecutor(
+            max_workers=synchronization_workers,
+            initializer=setup_logger,
+            initargs=(PROGRESS_LEVEL,),
+        )
+    else:
+        synchronization_executor = ThreadPoolExecutor(max_workers=synchronization_workers)
 
     with ThreadPoolExecutor(max_workers=1) as extraction_executor:
-        with ThreadPoolExecutor(max_workers=1) as ocr_executor:
-            with ThreadPoolExecutor(max_workers=download_workers) as download_executor:
-                with ThreadPoolExecutor(max_workers=1) as synchronization_executor:
-                    for movie_path, existing_subtitle_path in video_jobs:
-                        subtitle_path = (
-                            path.abspath(args.target)
-                            if args.target
-                            else get_target_path_for_subtitle(
-                                movie_path,
-                                subdir=args.subdir,
-                                suffix=args.suffix,
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_OCR_JOBS) as ocr_executor:
+            with ThreadPoolExecutor(max_workers=1) as ocr_extraction_executor:
+                with ThreadPoolExecutor(max_workers=download_workers) as download_executor:
+                    with synchronization_executor:
+                        for movie_path, existing_subtitle_path in video_jobs:
+                            subtitle_path = (
+                                path.abspath(args.target)
+                                if args.target
+                                else get_target_path_for_subtitle(
+                                    movie_path,
+                                    subdir=args.subdir,
+                                    suffix=args.suffix,
+                                )
                             )
-                        )
-                        job = _BatchPipelineJob(movie_path, subtitle_path, existing_subtitle_path)
-                        jobs.append(job)
+                            job = _BatchPipelineJob(movie_path, subtitle_path, existing_subtitle_path)
+                            jobs.append(job)
 
-                        if existing_subtitle_path is None:
-                            download_future = download_executor.submit(
-                                _download_batch_movie,
-                                movie_path,
-                                args,
-                                browser_catalog,
-                            )
-                            active[download_future] = (job, "download")
-                        else:
-                            job.download_code = EXIT_CODE_OK
+                            if existing_subtitle_path is None:
+                                download_future = download_executor.submit(
+                                    _download_batch_movie,
+                                    movie_path,
+                                    args,
+                                    browser_catalog,
+                                )
+                                active[download_future] = (job, "download")
+                            else:
+                                job.download_code = EXIT_CODE_OK
 
-                        if not args.no_sync:
-                            reference_future = extraction_executor.submit(read_reference_subtitles, movie_path)
-                            active[reference_future] = (job, "references")
-                        elif existing_subtitle_path is not None:
-                            job.sync_scheduled = True
-                            sync_future = synchronization_executor.submit(
-                                _process_existing_subtitle,
-                                movie_path,
-                                subtitle_path,
-                                no_sync=True,
-                                signature=args.signature,
-                                language=args.lang,
-                                ocr_concurrency=1,
-                            )
-                            active[sync_future] = (job, "synchronize")
+                            if not args.no_sync:
+                                reference_future = extraction_executor.submit(read_reference_subtitles, movie_path)
+                                active[reference_future] = (job, "references")
+                            elif existing_subtitle_path is not None:
+                                job.sync_scheduled = True
+                                sync_future = synchronization_executor.submit(
+                                    _process_existing_subtitle,
+                                    movie_path,
+                                    subtitle_path,
+                                    no_sync=True,
+                                    signature=args.signature,
+                                    language=args.lang,
+                                    ocr_concurrency=1,
+                                )
+                                active[sync_future] = (job, "synchronize")
 
-                    while active:
-                        completed, _ = wait(active, return_when=FIRST_COMPLETED)
-                        for future in completed:
-                            job, stage = active.pop(future)
-                            try:
-                                if stage == "download":
-                                    job.download_code = future.result()
-                                    exit_code = max(exit_code, job.download_code)
-                                elif stage == "references":
-                                    job.references = future.result()
-                                    if job.download_code in (None, EXIT_CODE_OK) and any(
-                                        "image subtitle start times" in name for name, _ in job.references
-                                    ):
-                                        ocr_future = ocr_executor.submit(read_ocr_references, job.movie_path, 1)
-                                        active[ocr_future] = (job, "ocr")
-                                    else:
-                                        job.ocr_references = []
-                                elif stage == "ocr":
-                                    job.ocr_references = future.result()
-                                else:
-                                    exit_code = max(exit_code, future.result())
-                            except Exception as error:
-                                if stage == "ocr":
-                                    log.warning(
-                                        "OCR pipeline failed for %s; synchronizing without OCR: %s",
-                                        job.movie_path,
-                                        error,
-                                    )
-                                    job.ocr_references = []
-                                else:
-                                    log.error("Subtitle %s failed for %s: %s", stage, job.movie_path, error)
-                                    exit_code = max(exit_code, EXIT_CODE_FAILED)
+                        while active:
+                            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                            for future in completed:
+                                job, stage = active.pop(future)
+                                try:
                                     if stage == "download":
-                                        job.download_code = EXIT_CODE_FAILED
+                                        job.download_code = future.result()
+                                        exit_code = max(exit_code, job.download_code)
                                     elif stage == "references":
-                                        job.reference_failed = True
+                                        job.references = future.result()
+                                        job.ocr_required = any(
+                                            "image subtitle start times" in name for name, _ in job.references
+                                        )
+                                        if not job.ocr_required:
+                                            job.ocr_references = []
+                                    elif stage == "ocr_extract":
+                                        job.ocr_tracks = future.result()
+                                        if job.ocr_tracks is None:
+                                            job.ocr_references = []
+                                        else:
+                                            ocr_future = ocr_executor.submit(
+                                                read_ocr_references,
+                                                job.movie_path,
+                                                MAX_PARALLEL_OCR_JOBS,
+                                                job.ocr_tracks,
+                                            )
+                                            active[ocr_future] = (job, "ocr")
+                                    elif stage == "ocr":
+                                        job.ocr_references = future.result()
+                                        if job.ocr_tracks is not None:
+                                            job.ocr_tracks.cleanup()
+                                            job.ocr_tracks = None
+                                    else:
+                                        exit_code = max(exit_code, future.result())
+                                except Exception as error:
+                                    if stage in ("ocr", "ocr_extract"):
+                                        if job.ocr_tracks is not None:
+                                            job.ocr_tracks.cleanup()
+                                            job.ocr_tracks = None
+                                        log.warning(
+                                            "OCR pipeline failed for %s; synchronizing without OCR: %s",
+                                            job.movie_path,
+                                            error,
+                                        )
+                                        job.ocr_references = []
+                                    else:
+                                        log.error("Subtitle %s failed for %s: %s", stage, job.movie_path, error)
+                                        exit_code = max(exit_code, EXIT_CODE_FAILED)
+                                        if stage == "download":
+                                            job.download_code = EXIT_CODE_FAILED
+                                        elif stage == "references":
+                                            job.reference_failed = True
 
-                        for job in jobs:
-                            if job.sync_scheduled or job.download_code is None:
-                                continue
-                            if (
-                                not args.no_sync
-                                and (job.references is None or job.ocr_references is None)
-                                and not job.reference_failed
-                            ):
-                                continue
-                            job.sync_scheduled = True
-                            if job.download_code != EXIT_CODE_OK or job.reference_failed or args.no_sync:
-                                continue
-                            sync_future = synchronization_executor.submit(
-                                _process_existing_subtitle,
-                                job.movie_path,
-                                job.subtitle_path,
-                                no_sync=False,
-                                signature=args.signature,
-                                language=args.lang,
-                                ocr_concurrency=1,
-                                references=job.references,
-                                announce=job.existing_subtitle_path is not None,
-                                existing_subtitle=job.existing_subtitle_path is not None,
-                                ocr_references=job.ocr_references,
-                            )
-                            active[sync_future] = (job, "synchronize")
+                            active_ocr_jobs = sum(stage in ("ocr_extract", "ocr") for _, stage in active.values())
+                            ocr_extraction_active = any(stage == "ocr_extract" for _, stage in active.values())
+                            if active_ocr_jobs < MAX_OCR_PIPELINE_JOBS and not ocr_extraction_active:
+                                for job in jobs:
+                                    if (
+                                        job.ocr_required
+                                        and not job.ocr_extraction_scheduled
+                                        and job.download_code in (None, EXIT_CODE_OK)
+                                        and job.references is not None
+                                        and not job.reference_failed
+                                    ):
+                                        job.ocr_extraction_scheduled = True
+                                        ocr_extract_future = ocr_extraction_executor.submit(
+                                            extract_ocr_tracks,
+                                            job.movie_path,
+                                        )
+                                        active[ocr_extract_future] = (job, "ocr_extract")
+                                        break
+
+                            for job in jobs:
+                                if job.sync_scheduled or job.download_code is None:
+                                    continue
+                                if (
+                                    not args.no_sync
+                                    and (job.references is None or job.ocr_references is None)
+                                    and not job.reference_failed
+                                ):
+                                    continue
+                                job.sync_scheduled = True
+                                if job.download_code != EXIT_CODE_OK or job.reference_failed or args.no_sync:
+                                    continue
+                                sync_future = synchronization_executor.submit(
+                                    _process_existing_subtitle,
+                                    job.movie_path,
+                                    job.subtitle_path,
+                                    no_sync=False,
+                                    signature=args.signature,
+                                    language=args.lang,
+                                    ocr_concurrency=1,
+                                    references=job.references,
+                                    announce=job.existing_subtitle_path is not None,
+                                    existing_subtitle=job.existing_subtitle_path is not None,
+                                    ocr_references=job.ocr_references,
+                                )
+                                active[sync_future] = (job, "synchronize")
 
     return exit_code
 
