@@ -340,6 +340,137 @@ def test_read_sidecar_decodes_windows_1250(tmp_path):
     assert references == [(str(sidecar), content)]
 
 
+def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeypatch, caplog):
+    import json
+    import logging
+
+    import napi.subtitle_sync as sync
+
+    def fake_run(command, **kwargs):
+        if "-show_frames" in command:
+            return type(
+                "Result",
+                (),
+                {"stdout": json.dumps({"frames": [{"pts_time": "10.0", "num_rects": 1}]})},
+            )()
+        if "stream=index,codec_name:stream_tags=language,title" in command:
+            return type(
+                "Result",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "streams": [
+                                {
+                                    "index": 11,
+                                    "codec_name": "hdmv_pgs_subtitle",
+                                    "tags": {"language": "eng"},
+                                }
+                            ]
+                        }
+                    )
+                },
+            )()
+        raise AssertionError("Bitmap subtitles should not be muxed as SRT")
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    caplog.set_level(logging.WARNING)
+
+    references = read_reference_subtitles("video.mkv")
+
+    assert references[0][0] == "embedded: eng (image subtitle start times)"
+    assert "Could not extract embedded subtitle" not in caplog.text
+
+
+def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
+    import json
+    import logging
+    import subprocess
+
+    import napi.subtitle_sync as sync
+    from napi.logging_utils import PROGRESS_LEVEL
+
+    def fake_run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return type(
+                "Result",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "streams": [
+                                {"index": 2, "codec_name": "hdmv_pgs_subtitle"},
+                                {"index": 3, "codec_name": "hdmv_pgs_subtitle"},
+                            ]
+                        }
+                    )
+                },
+            )()
+        if command[0] == "ffmpeg":
+            return type("Result", (), {"stdout": b""})()
+        if command[1:3] == ["-m", "napi.pgsrip_runner"] and command[-1].endswith("stream-2.en.sup"):
+            raise subprocess.CalledProcessError(1, command, stderr=b"unreadable track")
+        if command[1:3] == ["-m", "napi.pgsrip_runner"] and command[-1].endswith("stream-3.en.sup"):
+            with open(command[-1][:-4] + ".srt", "w", encoding="utf-8") as subtitle_file:
+                subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\nSubtitle text\n")
+            return type("Result", (), {"stdout": b""})()
+        raise AssertionError("Unexpected subprocess command")
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    caplog.set_level(logging.DEBUG, logger="napi.subtitle_sync")
+
+    references = sync.read_ocr_references("video.mkv")
+
+    assert references == [("embedded: OCR stream 3", "1\n00:00:01,000 --> 00:00:02,000\nSubtitle text\n")]
+    assert any(record.levelno == logging.DEBUG and "stream 2" in record.message for record in caplog.records)
+    assert not any(record.levelno == logging.WARNING and "stream 2" in record.message for record in caplog.records)
+    assert any(
+        record.levelno == PROGRESS_LEVEL and record.message == "OCR succeeded for 1/2 embedded PGS subtitle tracks"
+        for record in caplog.records
+    )
+
+
+def test_pgsrip_uses_configured_gpu_environment(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import napi.subtitle_sync as sync
+
+    gpu_python = tmp_path / "gpu-python.exe"
+    gpu_python.touch()
+    (tmp_path / "napi-pgsrip-python.txt").write_text(str(gpu_python), encoding="utf-8")
+    monkeypatch.setattr(sync, "sys", SimpleNamespace(prefix=str(tmp_path), executable="cpu-python"))
+
+    assert sync._pgsrip_python() == str(gpu_python)
+
+
+def test_pgsrip_runner_enables_directml(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import napi.pgsrip_runner as runner
+
+    def config(self, version, lang, size):
+        return SimpleNamespace(
+            engine_cfg=SimpleNamespace(use_cuda=False, use_dml=False, dml_ep_cfg=None),
+        )
+
+    rapidocr_engine_module = ModuleType("pgsrip.engines.rapidocr")
+    rapidocr_engine_module.RapidOcrEngine = type("RapidOcrEngine", (), {"config": config})
+    onnxruntime = ModuleType("onnxruntime")
+    onnxruntime.get_available_providers = lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "pgsrip.engines.rapidocr", rapidocr_engine_module)
+    monkeypatch.setitem(sys.modules, "onnxruntime", onnxruntime)
+
+    runner._enable_cuda()
+    engine_config = rapidocr_engine_module.RapidOcrEngine().config("PP-OCRv6", "en", "small").engine_cfg
+
+    assert engine_config.use_dml is True
+    assert engine_config.use_cuda is False
+    assert engine_config.dml_ep_cfg is None
+
+
 def test_embedded_image_subtitles_fall_back_to_packet_timestamps(monkeypatch):
     import json
     import subprocess
@@ -358,7 +489,7 @@ def test_embedded_image_subtitles_fall_back_to_packet_timestamps(monkeypatch):
                 }
             )
             return type("Result", (), {"stdout": stdout})()
-        if any(argument.startswith("stream=index:") for argument in command):
+        if any(argument.startswith("stream=index,codec_name:") for argument in command):
             return type(
                 "Result",
                 (),

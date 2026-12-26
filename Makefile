@@ -8,8 +8,9 @@ clean:
 	@rm -rf .mypy_cache .pytest_cache dist
 
 configure:
-	@echo "---- Syncing project, development, OCR, and translation dependencies ----"
+	@echo "---- Syncing project, development, CPU OCR, and translation dependencies ----"
 	@$(PDM) sync --dev -G ocr
+	@$(PDM) run python -m napi.configure_gpu_ocr
 
 install: configure
 

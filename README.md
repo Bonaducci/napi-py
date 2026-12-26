@@ -23,7 +23,7 @@ CLI tool for downloading and synchronizing subtitles from napiprojekt.pl, fork o
 - If no exact file-hash match exists, the tool searches the Napiprojekt catalog using the video filename, filters candidates to within 45 seconds or 1% of the video runtime, then prefers the closest runtime with download count as a tie-breaker. Use `--catalog-url URL` to search a specific Napiprojekt title page instead.
 - Napiprojekt downloads are spaced at least 10 seconds apart. If the service returns HTTP 429, the app waits for the server's `Retry-After` value and retries automatically; if the header is missing, it uses exponential backoff.
 - Browser catalog mode requires one-time setup on Windows: open `chrome://extensions`, `edge://extensions`, or `brave://extensions`, enable Developer mode, choose **Load unpacked**, and select `napi\browser_extension` from this checkout. Copy the extension ID shown there, then register the native host with `pdm run napi-py-browser-host --extension-id YOUR_EXTENSION_ID`. The browser must be your default browser and have the extension enabled. Native-host diagnostics are written to `%LOCALAPPDATA%\napi-py\browser\native-host.log`. If Napiprojekt requests Cloudflare verification, complete it in the browser and press Enter in the terminal; the app continues automatically after seven seconds.
-- Embedded image subtitles are OCR'd with `pgsrip` and aligned against downloaded Polish text using Argos Translate. `make configure` installs these dependencies; the first run downloads the OCR and Polish-to-English models. OCR, translation, and matching run locally. The aligner matches translated cue text and preserves cue spacing while correcting global offset/speed. `ffprobe` and `ffmpeg` are required to inspect/extract embedded tracks. Frame-based MicroDVD downloads are converted to SRT using the video's frame rate. The app checks `tools/ffmpeg/bin` before searching `PATH`; that local directory is git-ignored.
+- Embedded image subtitles are OCR'd with `pgsrip` and aligned against downloaded Polish text using Argos Translate. `make configure` installs these dependencies and, when `nvidia-smi` detects an NVIDIA GPU on Windows, creates an isolated DirectML OCR environment alongside the CPU translation environment. Otherwise OCR runs on CPU. The first run downloads the OCR and Polish-to-English models. OCR, translation, and matching run locally. The aligner matches translated cue text and preserves cue spacing while correcting global offset/speed. `ffprobe` and `ffmpeg` are required to inspect/extract embedded tracks. Frame-based MicroDVD downloads are converted to SRT using the video's frame rate. The app checks `tools/ffmpeg/bin` before searching `PATH`; that local directory is git-ignored.
 
 ## usage as lib
 ```python
@@ -41,6 +41,6 @@ print(subs_path)
 The library helper saves an `.srt` file next to the video by default.
 
 ## development
-- `make configure` syncs project, development, OCR, and translation dependencies from `pdm.lock`
+- `make configure` syncs project, development, OCR, and translation dependencies from `pdm.lock`; it sets up isolated GPU OCR when an NVIDIA GPU is detected on Windows.
 - `make test` runs tests
 - `make build` creates installable package

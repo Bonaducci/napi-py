@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import zipfile
 from difflib import SequenceMatcher
@@ -25,6 +26,7 @@ TIMESTAMP_PATTERN = re.compile(
 MIN_SYNC_SCALE = 0.95
 MAX_SYNC_SCALE = 1.05
 START_MATCH_TOLERANCE_SECONDS = 2.5
+BITMAP_SUBTITLE_CODECS = {"dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle", "xsub"}
 
 
 class Cue:
@@ -328,6 +330,25 @@ def _ocr_worker_count(concurrent_jobs: int) -> int:
     return max(1, min(50, cpu_count // max(1, concurrent_jobs)))
 
 
+def _pgsrip_python() -> str:
+    marker_path = os.path.join(sys.prefix, "napi-pgsrip-python.txt")
+    try:
+        with open(marker_path, "r", encoding="utf-8") as marker_file:
+            gpu_python = marker_file.read().strip()
+    except FileNotFoundError:
+        return sys.executable
+    except OSError as error:
+        log.warning("Could not read the configured GPU OCR environment: %s", error)
+        return sys.executable
+
+    if gpu_python and os.path.isfile(gpu_python):
+        log.log(PROGRESS_LEVEL, "Using DirectML GPU environment for PGS OCR")
+        return gpu_python
+
+    log.warning("Configured GPU OCR interpreter is unavailable; using the current Python environment")
+    return sys.executable
+
+
 def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tuple[int, str]]:
     ffprobe = find_executable("ffprobe")
     ffmpeg = find_executable("ffmpeg")
@@ -361,9 +382,14 @@ def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tupl
             log.warning("Could not inspect embedded image subtitles for OCR: %s", error)
             return
 
-    for stream in streams:
-        if stream.get("codec_name") != "hdmv_pgs_subtitle" or stream.get("index") is None:
-            continue
+    pgs_streams = [
+        stream
+        for stream in streams
+        if stream.get("codec_name") == "hdmv_pgs_subtitle" and stream.get("index") is not None
+    ]
+    pgsrip_python = _pgsrip_python() if pgs_streams else sys.executable
+    successful = 0
+    for stream in pgs_streams:
         stream_index = stream["index"]
         with tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-") as temporary_directory:
             sup_path = os.path.join(temporary_directory, "stream-{}.en.sup".format(stream_index))
@@ -394,7 +420,9 @@ def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tupl
                 with _ocr_lock:
                     subprocess.run(
                         [
-                            pgsrip,
+                            pgsrip_python,
+                            "-m",
+                            "napi.pgsrip_runner",
                             "rip",
                             "--language",
                             "en",
@@ -414,11 +442,14 @@ def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tupl
                 with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
                     text = subtitle_file.read()
             except (OSError, subprocess.SubprocessError) as error:
-                log.warning("Could not OCR embedded subtitle stream %s: %s", stream_index, error)
+                log.debug("Could not OCR embedded subtitle stream %s: %s", stream_index, error)
                 continue
 
         if parse_subtitles(text):
+            successful += 1
             yield stream_index, text
+    if pgs_streams:
+        log.log(PROGRESS_LEVEL, "OCR succeeded for %s/%s embedded PGS subtitle tracks", successful, len(pgs_streams))
 
 
 def read_ocr_references(movie_path: str, concurrent_jobs: int = 1) -> List[Tuple[str, str]]:
@@ -548,7 +579,7 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
                 "-select_streams",
                 "s",
                 "-show_entries",
-                "stream=index:stream_tags=language,title",
+                "stream=index,codec_name:stream_tags=language,title",
                 "-of",
                 "json",
                 movie_path,
@@ -582,6 +613,17 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
             continue
         tags = stream.get("tags", {})
         description = tags.get("title") or tags.get("language") or "stream {}".format(stream_index)
+        if stream.get("codec_name") in BITMAP_SUBTITLE_CODECS:
+            frame_timestamps[stream_index] = _read_subtitle_frame_starts(ffprobe, movie_path, stream_index)
+            times = frame_timestamps[stream_index]
+            if times:
+                log.log(PROGRESS_LEVEL, "Using embedded image subtitle start times for %s", description)
+                subtitles.append(
+                    ("{} (image subtitle start times)".format(description), _render_subtitle_frame_starts(times))
+                )
+            else:
+                log.warning("Could not read timestamps for embedded image subtitle %s", description)
+            continue
         try:
             extracted = subprocess.run(
                 [
