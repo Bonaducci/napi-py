@@ -6,9 +6,11 @@ import sys
 import tempfile
 import time
 import traceback
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from dataclasses import dataclass
 from os import path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from napi import NapiPy
 from napi.browser_catalog import NapiprojektBrowserCatalog
@@ -24,13 +26,19 @@ from napi.encoding import decode_subs, encode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.store_subs import get_target_path_for_subtitle
 from napi.subtitle_format import convert_subtitle_to_srt, is_microdvd_subtitle, normalize_legacy_italics
-from napi.subtitle_sync import append_signature, read_reference_subtitles, synchronize_subtitle_file
+from napi.subtitle_sync import (
+    append_signature,
+    read_ocr_references,
+    read_reference_subtitles,
+    synchronize_subtitle_file,
+)
 
 EXIT_CODE_OK = 0
 EXIT_CODE_WRONG_ARGS = 1
 EXIT_CODE_NO_SUCH_MOVIE = 2
 EXIT_SUBS_NOT_FOUND = 4
 EXIT_CODE_FAILED = 5
+MAX_PARALLEL_DOWNLOADS = 2
 VIDEO_EXTENSIONS = {
     ".3gp",
     ".avi",
@@ -279,6 +287,8 @@ def main(
     suffix: Optional[str] = None,
     src: Optional[str] = None,
     lang: str = "pol",
+    ocr_concurrency: int = 1,
+    defer_sync: bool = False,
 ) -> None:
     log = logging.getLogger()
     if lang not in ("pol", "eng"):
@@ -287,6 +297,8 @@ def main(
     subtitles_path = path.abspath(
         subtitles_path or get_target_path_for_subtitle(movie_path, subdir=subdir, suffix=suffix)
     )
+    reference_executor: Optional[ThreadPoolExecutor] = None
+    reference_future: Optional[Future[List[Tuple[str, str]]]] = None
     if path.exists(movie_path):
         if use_hash and use_hash.startswith("napiprojekt:"):
             use_hash = use_hash.partition("napiprojekt:")[-1]
@@ -301,10 +313,17 @@ def main(
                     movie_hash,
                     details,
                 )
-                src_enc, tgt_src, tmp_file = napi_client.download_subs(movie_hash, use_enc=from_enc, lang=lang)
             else:
                 source_path = _resolve_source_subtitle(src, movie_path, lang)
                 log.info("Using source subtitle %s\n%s", source_path, details)
+
+            if sync_subtitles:
+                reference_executor = ThreadPoolExecutor(max_workers=1)
+                reference_future = reference_executor.submit(read_reference_subtitles, movie_path)
+
+            if src is None:
+                src_enc, tgt_src, tmp_file = napi_client.download_subs(movie_hash, use_enc=from_enc, lang=lang)
+            else:
                 src_enc, tgt_src, tmp_file = _stage_source_subtitle(source_path, use_enc=from_enc)
             if src is None and tmp_file is None:
                 video_duration = get_video_duration(movie_path)
@@ -358,12 +377,18 @@ def main(
                 else:
                     log.warning("Downloaded subtitle format is not recognized; saving without format conversion")
                 if sync_subtitles:
-                    references = read_reference_subtitles(movie_path)
+                    references = reference_future.result() if reference_future is not None else []
                     if references:
-                        synchronize_subtitle_file(tmp_file, references, movie_path=movie_path, language=lang)
+                        synchronize_subtitle_file(
+                            tmp_file,
+                            references,
+                            movie_path=movie_path,
+                            language=lang,
+                            ocr_concurrency=ocr_concurrency,
+                        )
                     else:
                         log.log(PROGRESS_LEVEL, "No original subtitle tracks found; skipping timestamp synchronization")
-                else:
+                elif not defer_sync:
                     log.log(PROGRESS_LEVEL, "Skipping timestamp synchronization (--no-sync)")
                 if signature is not None and append_signature(tmp_file, signature):
                     log.log(PROGRESS_LEVEL, "Appended subtitle signature")
@@ -383,9 +408,241 @@ def main(
             traceback.print_exc()
             log.error(e)
             exit(EXIT_CODE_FAILED)
+        finally:
+            if reference_executor is not None:
+                reference_executor.shutdown(wait=True)
     else:
         log.error("No such file: {}".format(movie_path))
         exit(EXIT_CODE_NO_SUCH_MOVIE)
+
+
+def _process_existing_subtitle(
+    movie_path: str,
+    subtitle_path: str,
+    no_sync: bool,
+    signature: Optional[str],
+    language: str,
+    ocr_concurrency: int,
+    references: Optional[List[Tuple[str, str]]] = None,
+    announce: bool = True,
+    existing_subtitle: bool = True,
+    ocr_references: Optional[List[Tuple[str, str]]] = None,
+) -> int:
+    log = logging.getLogger()
+    try:
+        if no_sync:
+            if signature is not None and announce:
+                log.info(
+                    "Processing existing subtitles for %s\n%s",
+                    path.basename(movie_path),
+                    _video_details(movie_path),
+                )
+            log.log(
+                PROGRESS_LEVEL,
+                "Skipping synchronization for existing subtitle (--no-sync): %s",
+                movie_path,
+            )
+        else:
+            if announce:
+                log.info(
+                    "Processing existing subtitles for %s\n%s",
+                    path.basename(movie_path),
+                    _video_details(movie_path),
+                )
+            progress_message = (
+                "Rechecking synchronization for existing subtitle: %s"
+                if existing_subtitle
+                else "Synchronizing downloaded subtitle: %s"
+            )
+            log.log(PROGRESS_LEVEL, progress_message, movie_path)
+            if references is None:
+                references = read_reference_subtitles(movie_path)
+            if references:
+                synchronize_subtitle_file(
+                    subtitle_path,
+                    references,
+                    movie_path=movie_path,
+                    language=language,
+                    ocr_concurrency=ocr_concurrency,
+                    ocr_references=ocr_references,
+                )
+            else:
+                message = (
+                    "No original subtitle tracks found; leaving existing subtitle unchanged"
+                    if existing_subtitle
+                    else "No original subtitle tracks found; skipping timestamp synchronization"
+                )
+                log.log(PROGRESS_LEVEL, message)
+        if signature is not None and append_signature(subtitle_path, signature):
+            log.log(PROGRESS_LEVEL, "Appended subtitle signature")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        log.error("Could not update existing subtitle for %s: %s", movie_path, error)
+        return EXIT_CODE_FAILED
+    return EXIT_CODE_OK
+
+
+@dataclass
+class _BatchPipelineJob:
+    movie_path: str
+    subtitle_path: str
+    existing_subtitle_path: Optional[str]
+    download_code: Optional[int] = None
+    references: Optional[List[Tuple[str, str]]] = None
+    ocr_references: Optional[List[Tuple[str, str]]] = None
+    reference_failed: bool = False
+    sync_scheduled: bool = False
+
+
+def _download_batch_movie(
+    movie_path: str,
+    args: argparse.Namespace,
+    browser_catalog: Optional[NapiprojektBrowserCatalog],
+) -> int:
+    try:
+        main(
+            movie_path,
+            subtitles_path=args.target,
+            use_hash=args.hash,
+            from_enc=args.from_enc,
+            catalog_url=args.catalog_url,
+            browser_catalog=browser_catalog,
+            sync_subtitles=False,
+            signature=args.signature if args.no_sync else None,
+            subdir=args.subdir,
+            suffix=args.suffix,
+            src=args.src,
+            lang=args.lang,
+            defer_sync=not args.no_sync,
+        )
+    except SystemExit as error:
+        code = error.code if isinstance(error.code, int) else EXIT_CODE_FAILED
+        if code != EXIT_CODE_OK:
+            logging.getLogger().error("Subtitle processing failed for %s (exit code %s)", movie_path, code)
+        return code
+    return EXIT_CODE_OK
+
+
+def _process_batch_pipeline(
+    video_jobs: List[Tuple[str, Optional[str]]],
+    args: argparse.Namespace,
+    browser_catalog: Optional[NapiprojektBrowserCatalog],
+) -> int:
+    log = logging.getLogger()
+    download_count = sum(existing_subtitle_path is None for _, existing_subtitle_path in video_jobs)
+    download_workers = max(1, min(MAX_PARALLEL_DOWNLOADS, download_count))
+    exit_code = EXIT_CODE_OK
+    jobs: List[_BatchPipelineJob] = []
+    active: Dict[Future, Tuple[_BatchPipelineJob, str]] = {}
+
+    with ThreadPoolExecutor(max_workers=1) as extraction_executor:
+        with ThreadPoolExecutor(max_workers=1) as ocr_executor:
+            with ThreadPoolExecutor(max_workers=download_workers) as download_executor:
+                with ThreadPoolExecutor(max_workers=1) as synchronization_executor:
+                    for movie_path, existing_subtitle_path in video_jobs:
+                        subtitle_path = (
+                            path.abspath(args.target)
+                            if args.target
+                            else get_target_path_for_subtitle(
+                                movie_path,
+                                subdir=args.subdir,
+                                suffix=args.suffix,
+                            )
+                        )
+                        job = _BatchPipelineJob(movie_path, subtitle_path, existing_subtitle_path)
+                        jobs.append(job)
+
+                        if existing_subtitle_path is None:
+                            download_future = download_executor.submit(
+                                _download_batch_movie,
+                                movie_path,
+                                args,
+                                browser_catalog,
+                            )
+                            active[download_future] = (job, "download")
+                        else:
+                            job.download_code = EXIT_CODE_OK
+
+                        if not args.no_sync:
+                            reference_future = extraction_executor.submit(read_reference_subtitles, movie_path)
+                            active[reference_future] = (job, "references")
+                        elif existing_subtitle_path is not None:
+                            job.sync_scheduled = True
+                            sync_future = synchronization_executor.submit(
+                                _process_existing_subtitle,
+                                movie_path,
+                                subtitle_path,
+                                no_sync=True,
+                                signature=args.signature,
+                                language=args.lang,
+                                ocr_concurrency=1,
+                            )
+                            active[sync_future] = (job, "synchronize")
+
+                    while active:
+                        completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                        for future in completed:
+                            job, stage = active.pop(future)
+                            try:
+                                if stage == "download":
+                                    job.download_code = future.result()
+                                    exit_code = max(exit_code, job.download_code)
+                                elif stage == "references":
+                                    job.references = future.result()
+                                    if job.download_code in (None, EXIT_CODE_OK) and any(
+                                        "image subtitle start times" in name for name, _ in job.references
+                                    ):
+                                        ocr_future = ocr_executor.submit(read_ocr_references, job.movie_path, 1)
+                                        active[ocr_future] = (job, "ocr")
+                                    else:
+                                        job.ocr_references = []
+                                elif stage == "ocr":
+                                    job.ocr_references = future.result()
+                                else:
+                                    exit_code = max(exit_code, future.result())
+                            except Exception as error:
+                                if stage == "ocr":
+                                    log.warning(
+                                        "OCR pipeline failed for %s; synchronizing without OCR: %s",
+                                        job.movie_path,
+                                        error,
+                                    )
+                                    job.ocr_references = []
+                                else:
+                                    log.error("Subtitle %s failed for %s: %s", stage, job.movie_path, error)
+                                    exit_code = max(exit_code, EXIT_CODE_FAILED)
+                                    if stage == "download":
+                                        job.download_code = EXIT_CODE_FAILED
+                                    elif stage == "references":
+                                        job.reference_failed = True
+
+                        for job in jobs:
+                            if job.sync_scheduled or job.download_code is None:
+                                continue
+                            if (
+                                not args.no_sync
+                                and (job.references is None or job.ocr_references is None)
+                                and not job.reference_failed
+                            ):
+                                continue
+                            job.sync_scheduled = True
+                            if job.download_code != EXIT_CODE_OK or job.reference_failed or args.no_sync:
+                                continue
+                            sync_future = synchronization_executor.submit(
+                                _process_existing_subtitle,
+                                job.movie_path,
+                                job.subtitle_path,
+                                no_sync=False,
+                                signature=args.signature,
+                                language=args.lang,
+                                ocr_concurrency=1,
+                                references=job.references,
+                                announce=job.existing_subtitle_path is not None,
+                                existing_subtitle=job.existing_subtitle_path is not None,
+                                ocr_references=job.ocr_references,
+                            )
+                            active[sync_future] = (job, "synchronize")
+
+    return exit_code
 
 
 def cli_main():
@@ -402,79 +659,25 @@ def cli_main():
             if not movie_paths:
                 log.error("No supported video files found in {}".format(args.movie_path))
                 exit(EXIT_CODE_NO_SUCH_MOVIE)
+            video_jobs: List[Tuple[str, Optional[str]]] = []
             pending_paths = []
             for movie_path in movie_paths:
                 subtitle_path = get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix=args.suffix)
-                if path.exists(subtitle_path) and args.src is None:
-                    try:
-                        if args.no_sync:
-                            if args.signature is not None:
-                                log.info(
-                                    "Processing existing subtitles for %s\n%s",
-                                    path.basename(movie_path),
-                                    _video_details(movie_path),
-                                )
-                            log.log(
-                                PROGRESS_LEVEL,
-                                "Skipping synchronization for existing subtitle (--no-sync): %s",
-                                movie_path,
-                            )
-                        else:
-                            log.info(
-                                "Processing existing subtitles for %s\n%s",
-                                path.basename(movie_path),
-                                _video_details(movie_path),
-                            )
-                            log.log(
-                                PROGRESS_LEVEL,
-                                "Rechecking synchronization for existing subtitle: %s",
-                                movie_path,
-                            )
-                            references = read_reference_subtitles(movie_path)
-                            if references:
-                                synchronize_subtitle_file(
-                                    subtitle_path, references, movie_path=movie_path, language=args.lang
-                                )
-                            else:
-                                log.log(
-                                    PROGRESS_LEVEL,
-                                    "No original subtitle tracks found; leaving existing subtitle unchanged",
-                                )
-                        if args.signature is not None and append_signature(subtitle_path, args.signature):
-                            log.log(PROGRESS_LEVEL, "Appended subtitle signature")
-                    except (OSError, subprocess.SubprocessError, ValueError) as error:
-                        log.error("Could not update existing subtitle for %s: %s", movie_path, error)
-                else:
+                existing_subtitle_path = subtitle_path if path.exists(subtitle_path) and args.src is None else None
+                video_jobs.append((movie_path, existing_subtitle_path))
+                if existing_subtitle_path is None:
                     pending_paths.append(movie_path)
-            if not pending_paths:
-                log.log(PROGRESS_LEVEL, "No videos need subtitles")
-                exit(EXIT_CODE_OK)
 
             browser_context = (
                 NapiprojektBrowserCatalog()
-                if args.src is None and args.browser_catalog is not False
+                if pending_paths and args.src is None and args.browser_catalog is not False
                 else nullcontext(None)
             )
             exit_code = EXIT_CODE_OK
             with browser_context as browser_catalog:
-                for movie_path in pending_paths:
-                    try:
-                        main(
-                            movie_path,
-                            from_enc=args.from_enc,
-                            browser_catalog=browser_catalog,
-                            sync_subtitles=not args.no_sync,
-                            signature=args.signature,
-                            subdir=args.subdir,
-                            suffix=args.suffix,
-                            src=args.src,
-                            lang=args.lang,
-                        )
-                    except SystemExit as error:
-                        code = error.code if isinstance(error.code, int) else EXIT_CODE_FAILED
-                        if code != EXIT_CODE_OK:
-                            log.error("Subtitle processing failed for %s (exit code %s)", movie_path, code)
-                            exit_code = max(exit_code, code)
+                exit_code = _process_batch_pipeline(video_jobs, args, browser_catalog)
+            if not pending_paths:
+                log.log(PROGRESS_LEVEL, "No videos need subtitles")
             exit(exit_code)
 
         if args.src is not None and (args.hash or args.catalog_url):
@@ -482,20 +685,12 @@ def cli_main():
         use_browser_catalog = args.src is None and args.browser_catalog and not args.catalog_url
         browser_context = NapiprojektBrowserCatalog() if use_browser_catalog else nullcontext(None)
         with browser_context as browser_catalog:
-            main(
-                args.movie_path,
-                subtitles_path=args.target,
-                use_hash=args.hash,
-                from_enc=args.from_enc,
-                catalog_url=args.catalog_url,
-                browser_catalog=browser_catalog,
-                sync_subtitles=not args.no_sync,
-                signature=args.signature,
-                subdir=args.subdir,
-                suffix=args.suffix,
-                src=args.src,
-                lang=args.lang,
+            exit_code = _process_batch_pipeline(
+                [(path.abspath(args.movie_path), None)],
+                args,
+                browser_catalog,
             )
+        exit(exit_code)
     except Exception as e:
         log.error("Parameters error: {}".format(e))
         exit(EXIT_CODE_WRONG_ARGS)

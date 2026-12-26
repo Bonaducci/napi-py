@@ -8,13 +8,17 @@ import tempfile
 import zipfile
 from difflib import SequenceMatcher
 from statistics import median
-from typing import Dict, List, Optional, Tuple
+from threading import Lock
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from napi.encoding import decode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 
 log = logging.getLogger(__name__)
+_translation_lock = Lock()
+_media_extraction_lock = Lock()
+_ocr_lock = Lock()
 TIMESTAMP_PATTERN = re.compile(
     r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*" r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})"
 )
@@ -242,6 +246,11 @@ def _get_installed_translation_languages(translate_module):
 
 
 def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
+    with _translation_lock:
+        return _translate_polish_candidate_locked(candidate)
+
+
+def _translate_polish_candidate_locked(candidate: List[Cue]) -> Optional[List[Cue]]:
     try:
         package = importlib.import_module("argostranslate.package")
         translate = importlib.import_module("argostranslate.translate")
@@ -314,86 +323,93 @@ def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
         return None
 
 
-def _read_ocr_reference(movie_path: str, translated_candidate: List[Cue]) -> Optional[Tuple[str, str]]:
+def _ocr_worker_count(concurrent_jobs: int) -> int:
+    cpu_count = os.process_cpu_count() or os.cpu_count() or 1
+    return max(1, min(50, cpu_count // max(1, concurrent_jobs)))
+
+
+def _iter_ocr_references(movie_path: str, concurrent_jobs: int) -> Iterator[Tuple[int, str]]:
     ffprobe = find_executable("ffprobe")
     ffmpeg = find_executable("ffmpeg")
     pgsrip = find_executable("pgsrip")
     if ffprobe is None or ffmpeg is None or pgsrip is None:
         log.warning("PGS OCR needs ffprobe, ffmpeg, and pgsrip; skipping OCR-based synchronization")
-        return None
+        return
 
-    try:
-        probe = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-select_streams",
-                "s",
-                "-show_entries",
-                "stream=index,codec_name:stream_tags=language,title",
-                "-of",
-                "json",
-                movie_path,
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
-        streams = json.loads(probe.stdout).get("streams", [])
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        log.warning("Could not inspect embedded image subtitles for OCR: %s", error)
-        return None
+    with _media_extraction_lock:
+        try:
+            probe = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "s",
+                    "-show_entries",
+                    "stream=index,codec_name:stream_tags=language,title",
+                    "-of",
+                    "json",
+                    movie_path,
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            streams = json.loads(probe.stdout).get("streams", [])
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            log.warning("Could not inspect embedded image subtitles for OCR: %s", error)
+            return
 
     for stream in streams:
         if stream.get("codec_name") != "hdmv_pgs_subtitle" or stream.get("index") is None:
             continue
         stream_index = stream["index"]
-        description = "embedded: OCR stream {}".format(stream_index)
         with tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-") as temporary_directory:
             sup_path = os.path.join(temporary_directory, "stream-{}.en.sup".format(stream_index))
             try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-nostdin",
-                        "-hide_banner",
-                        "-v",
-                        "error",
-                        "-i",
-                        movie_path,
-                        "-map",
-                        "0:{}".format(stream_index),
-                        "-c:s",
-                        "copy",
-                        "-f",
-                        "sup",
-                        sup_path,
-                    ],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=600,
-                )
-                subprocess.run(
-                    [
-                        pgsrip,
-                        "rip",
-                        "--language",
-                        "en",
-                        "--engine",
-                        "rapidocr",
-                        "--workers",
-                        "2",
-                        "--no-post-processor",
-                        sup_path,
-                    ],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=600,
-                )
+                with _media_extraction_lock:
+                    subprocess.run(
+                        [
+                            ffmpeg,
+                            "-nostdin",
+                            "-hide_banner",
+                            "-v",
+                            "error",
+                            "-i",
+                            movie_path,
+                            "-map",
+                            "0:{}".format(stream_index),
+                            "-c:s",
+                            "copy",
+                            "-f",
+                            "sup",
+                            sup_path,
+                        ],
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
+                    )
+                with _ocr_lock:
+                    subprocess.run(
+                        [
+                            pgsrip,
+                            "rip",
+                            "--language",
+                            "en",
+                            "--workers",
+                            str(_ocr_worker_count(concurrent_jobs)),
+                            "--engine",
+                            "rapidocr",
+                            "--no-post-processor",
+                            sup_path,
+                        ],
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
+                    )
                 srt_path = os.path.splitext(sup_path)[0] + ".srt"
                 with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
                     text = subtitle_file.read()
@@ -401,6 +417,21 @@ def _read_ocr_reference(movie_path: str, translated_candidate: List[Cue]) -> Opt
                 log.warning("Could not OCR embedded subtitle stream %s: %s", stream_index, error)
                 continue
 
+        if parse_subtitles(text):
+            yield stream_index, text
+
+
+def read_ocr_references(movie_path: str, concurrent_jobs: int = 1) -> List[Tuple[str, str]]:
+    return [
+        ("embedded: OCR stream {}".format(stream_index), text)
+        for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs)
+    ]
+
+
+def _read_ocr_reference(
+    movie_path: str, translated_candidate: List[Cue], concurrent_jobs: int = 1
+) -> Optional[Tuple[str, str]]:
+    for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs):
         ocr_cues = parse_subtitles(text)
         transform = _estimate_text_transform(ocr_cues, translated_candidate)
         minimum_matches = max(3, int(min(len(ocr_cues), len(translated_candidate)) * 0.05))
@@ -411,6 +442,7 @@ def _read_ocr_reference(movie_path: str, translated_candidate: List[Cue]) -> Opt
                 stream_index,
             )
             continue
+        description = "embedded: OCR stream {}".format(stream_index)
         log.log(
             PROGRESS_LEVEL,
             "OCR matched %s translated subtitle cues against embedded stream %s",
@@ -592,7 +624,8 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
 
 
 def read_reference_subtitles(movie_path: str) -> List[Tuple[str, str]]:
-    embedded = [("embedded: {}".format(name), text) for name, text in _read_embedded(movie_path)]
+    with _media_extraction_lock:
+        embedded = [("embedded: {}".format(name), text) for name, text in _read_embedded(movie_path)]
     return embedded + _read_sidecar(movie_path)
 
 
@@ -619,6 +652,8 @@ def synchronize_subtitle_file(
     references: List[Tuple[str, str]],
     movie_path: Optional[str] = None,
     language: str = "pol",
+    ocr_concurrency: int = 1,
+    ocr_references: Optional[List[Tuple[str, str]]] = None,
 ) -> bool:
     if language not in ("pol", "eng"):
         raise ValueError("Unsupported subtitle language: {}".format(language))
@@ -633,9 +668,12 @@ def synchronize_subtitle_file(
     if movie_path and any("image subtitle start times" in name for name, _ in references):
         working_translated_candidate = candidate if language == "eng" else _translate_polish_candidate(candidate)
         if working_translated_candidate is not None:
-            ocr_reference = _read_ocr_reference(movie_path, working_translated_candidate)
-            if ocr_reference is not None:
-                references = references + [ocr_reference]
+            if ocr_references is None:
+                ocr_reference = _read_ocr_reference(movie_path, working_translated_candidate, ocr_concurrency)
+                if ocr_reference is not None:
+                    references = references + [ocr_reference]
+            else:
+                references = references + ocr_references
 
     parsed_references = [(name, parse_subtitles(reference_text)) for name, reference_text in references]
     parsed_references = [(name, reference) for name, reference in parsed_references if reference]

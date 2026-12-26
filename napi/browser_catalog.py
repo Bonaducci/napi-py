@@ -3,6 +3,7 @@ import os
 import select
 import sys
 import time
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from napi.browser_bridge import BrowserBridge
@@ -27,6 +28,7 @@ class NapiprojektBrowserCatalog:
         self._startup_error: Optional[str] = None
         self._verification_acknowledged = False
         self._verification_prompt_error: Optional[str] = None
+        self._search_lock = Lock()
 
     def __enter__(self) -> "NapiprojektBrowserCatalog":
         return self
@@ -51,6 +53,10 @@ class NapiprojektBrowserCatalog:
         self._bridge = bridge
 
     def search_candidates(self, movie_path: str) -> List[SubtitleCandidate]:
+        with self._search_lock:
+            return self._search_candidates(movie_path)
+
+    def _search_candidates(self, movie_path: str) -> List[SubtitleCandidate]:
         if self._verification_prompt_error is not None:
             raise CatalogError(self._verification_prompt_error)
         self._start()
