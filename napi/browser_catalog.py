@@ -15,6 +15,7 @@ from napi.catalog import (
     catalog_search_data,
     parse_video_name,
     rank_candidates,
+    validate_catalog_url,
 )
 from napi.logging_utils import PROGRESS_LEVEL
 
@@ -52,13 +53,19 @@ class NapiprojektBrowserCatalog:
             raise
         self._bridge = bridge
 
-    def search_candidates(self, movie_path: str) -> List[SubtitleCandidate]:
+    def search_candidates(
+        self, movie_path: str, year: Optional[int] = None, catalog_url: Optional[str] = None
+    ) -> List[SubtitleCandidate]:
         with self._search_lock:
-            return self._search_candidates(movie_path)
+            return self._search_candidates(movie_path, year=year, catalog_url=catalog_url)
 
-    def _search_candidates(self, movie_path: str) -> List[SubtitleCandidate]:
+    def _search_candidates(
+        self, movie_path: str, year: Optional[int] = None, catalog_url: Optional[str] = None
+    ) -> List[SubtitleCandidate]:
         if self._verification_prompt_error is not None:
             raise CatalogError(self._verification_prompt_error)
+        if catalog_url is not None:
+            validate_catalog_url(catalog_url)
         self._start()
         bridge = self._bridge
         if bridge is None:
@@ -69,18 +76,25 @@ class NapiprojektBrowserCatalog:
 
         job: Dict[str, Any] = {
             "action": "search",
-            "form": catalog_search_data(movie_path),
+            "form": catalog_search_data(movie_path, year=year),
             "search_url": CATALOG_SEARCH_URL,
             "catalog_page_prefix": CATALOG_PAGE_PREFIX,
             "is_episode": is_episode,
             "season": season,
             "episode": episode,
         }
+        if catalog_url is not None:
+            job["catalog_url"] = catalog_url
         response = bridge.request(job)
         if response.get("status") == "verification":
             resume_page_url = response.get("resume_page_url")
-            if isinstance(resume_page_url, str) and resume_page_url.startswith(CATALOG_PAGE_PREFIX):
-                job["resume_page_url"] = resume_page_url
+            if isinstance(resume_page_url, str):
+                try:
+                    validate_catalog_url(resume_page_url)
+                except CatalogError:
+                    pass
+                else:
+                    job["resume_page_url"] = resume_page_url
             if not self._verification_acknowledged:
                 try:
                     self._wait_for_user()

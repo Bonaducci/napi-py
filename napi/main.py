@@ -11,11 +11,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from os import path
 from typing import Dict, List, Optional, Tuple
+from urllib.error import URLError
 
 from napi import NapiPy
 from napi.browser_catalog import NapiprojektBrowserCatalog
 from napi.catalog import (
     CatalogError,
+    SubtitleCandidate,
     get_video_duration,
     get_video_frame_rate,
     parse_video_name,
@@ -25,7 +27,12 @@ from napi.catalog import (
 from napi.encoding import decode_subs, encode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.store_subs import get_target_path_for_subtitle
-from napi.subtitle_format import convert_subtitle_to_srt, is_microdvd_subtitle, normalize_legacy_italics
+from napi.subtitle_format import (
+    convert_subtitle_to_srt,
+    is_microdvd_subtitle,
+    normalize_legacy_italics,
+    remove_download_promo_cues,
+)
 from napi.subtitle_sync import (
     OcrTrackBatch,
     append_signature,
@@ -171,6 +178,12 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Use this Napiprojekt catalog page when searching for alternative subtitles",
     )
+    parser.add_argument(
+        "--year",
+        type=int,
+        default=None,
+        help="Use this year when searching Napiprojekt for a title",
+    )
     catalog_group = parser.add_mutually_exclusive_group()
     catalog_group.add_argument(
         "--browser-catalog",
@@ -279,6 +292,144 @@ def _stage_source_subtitle(source_path: str, use_enc: Optional[str] = None) -> T
     return source_encoding, target_encoding, temporary_file.name
 
 
+def _normalize_downloaded_subtitle(tmp_file: str, movie_path: str) -> None:
+    log = logging.getLogger()
+    with open(tmp_file, "r", encoding="utf-8-sig") as subtitle_file:
+        downloaded_subtitles = subtitle_file.read()
+    frame_rate = get_video_frame_rate(movie_path) if is_microdvd_subtitle(downloaded_subtitles) else None
+    subtitle_format, converted_subtitles = convert_subtitle_to_srt(downloaded_subtitles, frame_rate)
+    converted_subtitles, removed_promo_cues = remove_download_promo_cues(converted_subtitles)
+    if removed_promo_cues:
+        log.log(PROGRESS_LEVEL, "Removed %s promotional subtitle cues", removed_promo_cues)
+    if subtitle_format != "unknown" or converted_subtitles != downloaded_subtitles:
+        with open(tmp_file, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
+            subtitle_file.write(converted_subtitles)
+        if subtitle_format == "MicroDVD" and frame_rate is not None:
+            log.log(
+                PROGRESS_LEVEL,
+                "Converted frame-based subtitles to SRT using the video's %.3f fps",
+                frame_rate,
+            )
+        elif subtitle_format not in ("unknown", "SubRip/WebVTT"):
+            log.log(PROGRESS_LEVEL, "Converted %s subtitles to SRT", subtitle_format)
+    if subtitle_format == "unknown":
+        log.warning("Downloaded subtitle format is not recognized; saving without format conversion")
+
+
+def _search_catalog_candidates(
+    movie_path: str,
+    catalog_url: Optional[str],
+    year: Optional[int],
+    browser_catalog: Optional[NapiprojektBrowserCatalog],
+) -> List[SubtitleCandidate]:
+    log = logging.getLogger()
+    try:
+        if browser_catalog is not None:
+            return browser_catalog.search_candidates(movie_path, year=year, catalog_url=catalog_url)
+        return search_candidates(movie_path, catalog_url=catalog_url, year=year)
+    except CatalogError as error:
+        log.warning("Napiprojekt catalog search failed: %s", error)
+        if browser_catalog is None:
+            return []
+        try:
+            return search_candidates(movie_path, catalog_url=catalog_url, year=year)
+        except CatalogError as fallback_error:
+            log.warning("Direct Napiprojekt catalog fallback failed: %s", fallback_error)
+            return []
+
+
+def _try_alternative_catalog_subtitles(
+    movie_path: str,
+    subtitle_path: str,
+    references: List[Tuple[str, str]],
+    language: str,
+    ocr_concurrency: int,
+    ocr_references: Optional[List[Tuple[str, str]]],
+    catalog_url: Optional[str],
+    year: Optional[int],
+    browser_catalog: Optional[NapiprojektBrowserCatalog],
+    from_enc: Optional[str],
+) -> bool:
+    log = logging.getLogger()
+    candidates = _search_catalog_candidates(movie_path, catalog_url, year, browser_catalog)
+    if not candidates:
+        log.warning("%sNo alternate catalog subtitles were found", path.basename(movie_path))
+        return False
+
+    try:
+        video_duration = get_video_duration(movie_path)
+    except CatalogError as error:
+        log.warning("%sCould not compare alternate subtitle runtimes: %s", path.basename(movie_path), error)
+        return False
+    ranked_candidates = rank_candidates_by_duration(candidates, video_duration)
+    if not ranked_candidates:
+        log.warning(
+            "%sCatalog returned %s candidates, but none matched its %s-second runtime",
+            path.basename(movie_path),
+            len(candidates),
+            video_duration,
+        )
+        return False
+
+    with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+        current_subtitles = subtitle_file.read()
+    napi_client = NapiPy()
+    for candidate in ranked_candidates:
+        log.log(
+            PROGRESS_LEVEL,
+            "%sTrying alternate catalog subtitle %s (%s downloads, %s seconds)",
+            path.basename(movie_path),
+            candidate.movie_hash,
+            candidate.downloads if candidate.downloads is not None else "unknown",
+            candidate.duration_seconds,
+        )
+        candidate_file = None
+        try:
+            _, _, candidate_file = napi_client.download_subs(candidate.movie_hash, use_enc=from_enc, lang=language)
+            if candidate_file is None:
+                continue
+            _normalize_downloaded_subtitle(candidate_file, movie_path)
+            with open(candidate_file, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+                alternate_subtitles = subtitle_file.read()
+            if alternate_subtitles == current_subtitles:
+                log.debug(
+                    "%sAlternate candidate %s duplicates the current subtitle",
+                    path.basename(movie_path),
+                    candidate.movie_hash,
+                )
+                continue
+            alignment = synchronize_subtitle_file(
+                candidate_file,
+                references,
+                movie_path=movie_path,
+                language=language,
+                ocr_concurrency=ocr_concurrency,
+                ocr_references=ocr_references,
+            )
+            if alignment is None:
+                continue
+            napi_client.move_subs(candidate_file, subtitle_path)
+            log.log(
+                PROGRESS_LEVEL,
+                "%sUsing alternate catalog subtitle %s after successful alignment",
+                path.basename(movie_path),
+                candidate.movie_hash,
+            )
+            return True
+        except (CatalogError, OSError, subprocess.SubprocessError, URLError, ValueError) as error:
+            log.warning(
+                "%sCould not use alternate catalog subtitle %s: %s",
+                path.basename(movie_path),
+                candidate.movie_hash,
+                error,
+            )
+        finally:
+            if candidate_file is not None and os.path.exists(candidate_file):
+                os.remove(candidate_file)
+    log.warning("%sNo alternate catalog subtitle aligned; keeping the initial download", path.basename(movie_path))
+    return False
+
+
 def main(
     movie_path: str,
     subtitles_path: Optional[str] = None,
@@ -294,6 +445,7 @@ def main(
     lang: str = "pol",
     ocr_concurrency: int = 1,
     defer_sync: bool = False,
+    year: Optional[int] = None,
 ) -> None:
     log = logging.getLogger()
     if lang not in ("pol", "eng"):
@@ -332,25 +484,20 @@ def main(
                 src_enc, tgt_src, tmp_file = _stage_source_subtitle(source_path, use_enc=from_enc)
             if src is None and tmp_file is None:
                 video_duration = get_video_duration(movie_path)
-                try:
-                    candidates = (
-                        browser_catalog.search_candidates(movie_path)
-                        if browser_catalog is not None
-                        else search_candidates(movie_path, catalog_url=catalog_url)
-                    )
-                except CatalogError as error:
-                    log.warning("Napiprojekt catalog search failed: %s", error)
-                    candidates = []
-                    if browser_catalog is not None:
-                        try:
-                            candidates = search_candidates(movie_path, catalog_url=catalog_url)
-                        except CatalogError as fallback_error:
-                            log.warning("Direct Napiprojekt catalog fallback failed: %s", fallback_error)
+                candidates = _search_catalog_candidates(movie_path, catalog_url, year, browser_catalog)
                 if candidates and all(candidate.downloads is None for candidate in candidates):
                     log.warning(
                         "Napiprojekt did not expose download counts; using runtime closeness to rank candidates"
                     )
-                for candidate in rank_candidates_by_duration(candidates, video_duration):
+                duration_ranked_candidates = rank_candidates_by_duration(candidates, video_duration)
+                if candidates and not duration_ranked_candidates:
+                    log.warning(
+                        "Napiprojekt returned %s catalog candidates for %s, but none matched its %s-second runtime",
+                        len(candidates),
+                        path.basename(movie_path),
+                        video_duration,
+                    )
+                for candidate in duration_ranked_candidates:
                     log.log(
                         PROGRESS_LEVEL,
                         "Trying catalog subtitle %s (%s downloads, %s seconds)",
@@ -364,23 +511,7 @@ def main(
                     if tmp_file is not None:
                         break
             if src_enc is not None and tmp_file is not None:
-                with open(tmp_file, "r", encoding="utf-8-sig") as subtitle_file:
-                    downloaded_subtitles = subtitle_file.read()
-                frame_rate = get_video_frame_rate(movie_path) if is_microdvd_subtitle(downloaded_subtitles) else None
-                subtitle_format, converted_subtitles = convert_subtitle_to_srt(downloaded_subtitles, frame_rate)
-                if subtitle_format != "unknown":
-                    with open(tmp_file, "w", encoding="utf-8", newline="\n") as subtitle_file:
-                        subtitle_file.write(converted_subtitles)
-                    if subtitle_format == "MicroDVD" and frame_rate is not None:
-                        log.log(
-                            PROGRESS_LEVEL,
-                            "Converted frame-based subtitles to SRT using the video's %.3f fps",
-                            frame_rate,
-                        )
-                    elif subtitle_format != "SubRip/WebVTT":
-                        log.log(PROGRESS_LEVEL, "Converted %s subtitles to SRT", subtitle_format)
-                else:
-                    log.warning("Downloaded subtitle format is not recognized; saving without format conversion")
+                _normalize_downloaded_subtitle(tmp_file, movie_path)
                 if sync_subtitles:
                     references = reference_future.result() if reference_future is not None else []
                     if references:
@@ -432,8 +563,10 @@ def _process_existing_subtitle(
     announce: bool = True,
     existing_subtitle: bool = True,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
-) -> int:
+    defer_signature_on_alignment_failure: bool = False,
+) -> _SubtitleProcessResult:
     log = logging.getLogger()
+    alignment_failed = False
     try:
         if no_sync:
             if signature is not None and announce:
@@ -463,13 +596,16 @@ def _process_existing_subtitle(
             if references is None:
                 references = read_reference_subtitles(movie_path)
             if references:
-                synchronize_subtitle_file(
-                    subtitle_path,
-                    references,
-                    movie_path=movie_path,
-                    language=language,
-                    ocr_concurrency=ocr_concurrency,
-                    ocr_references=ocr_references,
+                alignment_failed = (
+                    synchronize_subtitle_file(
+                        subtitle_path,
+                        references,
+                        movie_path=movie_path,
+                        language=language,
+                        ocr_concurrency=ocr_concurrency,
+                        ocr_references=ocr_references,
+                    )
+                    is None
                 )
             else:
                 message = (
@@ -478,12 +614,22 @@ def _process_existing_subtitle(
                     else "No original subtitle tracks found; skipping timestamp synchronization"
                 )
                 log.log(PROGRESS_LEVEL, message)
-        if signature is not None and append_signature(subtitle_path, signature):
+        if (
+            signature is not None
+            and not (alignment_failed and defer_signature_on_alignment_failure)
+            and append_signature(subtitle_path, signature)
+        ):
             log.log(PROGRESS_LEVEL, "Appended subtitle signature")
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         log.error("Could not update existing subtitle for %s: %s", movie_path, error)
-        return EXIT_CODE_FAILED
-    return EXIT_CODE_OK
+        return _SubtitleProcessResult(EXIT_CODE_FAILED)
+    return _SubtitleProcessResult(EXIT_CODE_OK, alignment_failed)
+
+
+@dataclass
+class _SubtitleProcessResult:
+    exit_code: int
+    alignment_failed: bool = False
 
 
 @dataclass
@@ -513,6 +659,7 @@ def _download_batch_movie(
             use_hash=args.hash,
             from_enc=args.from_enc,
             catalog_url=args.catalog_url,
+            year=getattr(args, "year", None),
             browser_catalog=browser_catalog,
             sync_subtitles=False,
             signature=args.signature if args.no_sync else None,
@@ -629,8 +776,28 @@ def _process_batch_pipeline(
                                         if job.ocr_tracks is not None:
                                             job.ocr_tracks.cleanup()
                                             job.ocr_tracks = None
-                                    else:
-                                        exit_code = max(exit_code, future.result())
+                                    elif stage == "synchronize":
+                                        result = future.result()
+                                        exit_code = max(exit_code, result.exit_code)
+                                        if (
+                                            result.alignment_failed
+                                            and job.existing_subtitle_path is None
+                                            and args.src is None
+                                        ):
+                                            _try_alternative_catalog_subtitles(
+                                                job.movie_path,
+                                                job.subtitle_path,
+                                                job.references or [],
+                                                args.lang,
+                                                1,
+                                                job.ocr_references,
+                                                args.catalog_url,
+                                                getattr(args, "year", None),
+                                                browser_catalog,
+                                                args.from_enc,
+                                            )
+                                            if args.signature and append_signature(job.subtitle_path, args.signature):
+                                                log.log(PROGRESS_LEVEL, "Appended subtitle signature")
                                 except Exception as error:
                                     if stage in ("ocr", "ocr_extract"):
                                         if job.ocr_tracks is not None:
@@ -693,6 +860,9 @@ def _process_batch_pipeline(
                                     announce=job.existing_subtitle_path is not None,
                                     existing_subtitle=job.existing_subtitle_path is not None,
                                     ocr_references=job.ocr_references,
+                                    defer_signature_on_alignment_failure=(
+                                        job.existing_subtitle_path is None and args.src is None
+                                    ),
                                 )
                                 active[sync_future] = (job, "synchronize")
 
@@ -705,8 +875,8 @@ def cli_main():
         args = _parse_args()
         setup_logger(logging.DEBUG if args.debug else PROGRESS_LEVEL)
         if path.isdir(args.movie_path):
-            if args.target or args.hash or args.catalog_url:
-                raise ValueError("--target, --hash, and --catalog-url are only supported for a single video file")
+            if args.target or args.hash:
+                raise ValueError("--target and --hash are only supported for a single video file")
             if args.src is not None and not path.isdir(args.src):
                 raise ValueError("--src must be a subtitle directory when processing a video directory")
             movie_paths = _collect_video_files(path.abspath(args.movie_path))
@@ -736,7 +906,7 @@ def cli_main():
 
         if args.src is not None and (args.hash or args.catalog_url):
             raise ValueError("--hash and --catalog-url cannot be used with --src")
-        use_browser_catalog = args.src is None and args.browser_catalog and not args.catalog_url
+        use_browser_catalog = args.src is None and args.browser_catalog
         browser_context = NapiprojektBrowserCatalog() if use_browser_catalog else nullcontext(None)
         with browser_context as browser_catalog:
             exit_code = _process_batch_pipeline(

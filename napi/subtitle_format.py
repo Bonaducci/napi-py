@@ -17,6 +17,9 @@ TMPLAYER_CUE = re.compile(r"^\s*(?P<start>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3}
 ASS_TIMESTAMP = re.compile(r"(?P<hours>\d+):(?P<minutes>\d{2}):(?P<seconds>\d{2})\.(?P<centiseconds>\d{2})")
 ASS_STYLE = re.compile(r"\{\\([ibu])([01])\}", re.IGNORECASE)
 ASS_RESET = re.compile(r"\{\\r[^}]*\}", re.IGNORECASE)
+DOWNLOAD_WORD = re.compile(r"\bdownload\w*\b", re.IGNORECASE)
+SUBTITLE_WORD = re.compile(r"\bsubtitle\w*\b", re.IGNORECASE)
+NAPIPROJEKT_URL = re.compile(r"www\.napiprojekt\.pl", re.IGNORECASE)
 
 
 def normalize_legacy_italics(subtitles: str) -> str:
@@ -268,3 +271,38 @@ def convert_subtitle_to_srt(subtitles: str, frame_rate: Optional[float] = None) 
     if tmplayer is not None:
         return "TMPlayer", tmplayer
     return "unknown", content
+
+
+def remove_download_promo_cues(subtitles: str) -> Tuple[str, int]:
+    cues: List[str] = []
+    current_lines: List[str] = []
+    removed = 0
+
+    def retain_current_cue() -> None:
+        nonlocal removed
+        if not current_lines:
+            return
+        timestamp_index = next(
+            (index for index, line in enumerate(current_lines) if SRT_TIMESTAMP.search(line)),
+            None,
+        )
+        text = "\n".join(current_lines[timestamp_index + 1 :]) if timestamp_index is not None else ""
+        if NAPIPROJEKT_URL.search(text) or (DOWNLOAD_WORD.search(text) and SUBTITLE_WORD.search(text)):
+            removed += 1
+        else:
+            cues.append("\n".join(current_lines))
+        current_lines.clear()
+
+    for line in subtitles.splitlines():
+        if line.strip():
+            current_lines.append(line)
+        else:
+            retain_current_cue()
+    retain_current_cue()
+
+    if not removed:
+        return subtitles, 0
+    result = "\n\n".join(cues)
+    if result and subtitles.endswith(("\n", "\r")):
+        result += "\n"
+    return result, removed

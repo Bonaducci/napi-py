@@ -1004,7 +1004,7 @@ def append_signature(subtitle_path: str, signature: str) -> bool:
         return False
     signature_start = last_cue.end + 3
     cues.append(Cue(signature_start, signature_start + 5, signature))
-    with open(subtitle_path, "w", encoding="utf-8", newline="\n") as subtitle_file:
+    with open(subtitle_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
         subtitle_file.write(_render_subtitles(cues, 1.0, 0.0))
     return True
 
@@ -1016,7 +1016,7 @@ def synchronize_subtitle_file(
     language: str = "pol",
     ocr_concurrency: int = 1,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
-) -> bool:
+) -> Optional[bool]:
     prefix = _video_log_prefix(movie_path)
     if language not in ("pol", "eng"):
         raise ValueError("Unsupported subtitle language: {}".format(language))
@@ -1025,7 +1025,7 @@ def synchronize_subtitle_file(
     candidate = parse_subtitles(candidate_text)
     if not candidate:
         log.warning("%sDownloaded subtitle has no recognizable SRT cues; skipping synchronization", prefix)
-        return False
+        return None
 
     working_translated_candidate = None
     if movie_path and any("image subtitle start times" in name for name, _ in references):
@@ -1100,7 +1100,7 @@ def synchronize_subtitle_file(
 
     if last_alignment is None:
         log.warning("%sCould not align downloaded subtitles with the original timestamps", prefix)
-        return False
+        return None
 
     name, reference = last_alignment
     if abs(total_scale - 1.0) < 0.001 and abs(total_offset) < 1.0:
@@ -1122,7 +1122,7 @@ def synchronize_subtitle_file(
         1.0,
         0.0,
     )
-    with open(subtitle_path, "w", encoding="utf-8", newline="\n") as subtitle_file:
+    with open(subtitle_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
         subtitle_file.write(_render_subtitles(candidate, total_scale, total_offset))
     log.log(
         PROGRESS_LEVEL,

@@ -58,4 +58,4 @@ def decode_subs(subtitles_binary: bytes, use_enc: Optional[str] = None) -> Tuple
 
 
 def encode_subs(subs: str) -> Tuple[str, bytes]:
-    return "UTF-8", subs.encode("utf-8")
+    return "UTF-8-SIG", subs.encode("utf-8-sig")

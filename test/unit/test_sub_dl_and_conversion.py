@@ -131,8 +131,9 @@ def test_output_subtitles_use_utf8_for_polish_characters():
 
     target_encoding, encoded = encode_subs(text)
 
-    assert target_encoding == "UTF-8"
-    assert encoded.decode("utf-8") == text
+    assert target_encoding == "UTF-8-SIG"
+    assert encoded.startswith(b"\xef\xbb\xbf")
+    assert encoded.decode("utf-8-sig") == text
 
 
 def test_info_and_warning_log_messages_are_colored():

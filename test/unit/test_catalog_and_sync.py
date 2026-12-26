@@ -96,6 +96,23 @@ def test_parse_video_name_extracts_series_title_and_episode():
     assert (season, episode, year) == (1, 1, None)
 
 
+def test_parse_video_name_recognizes_anime_numbered_episodes():
+    title, is_episode, season, episode, year = parse_video_name(
+        "Fullmetal Alchemist - 01 - Those Who Challenge The Sun   [DarkDream].mkv"
+    )
+
+    assert title == "Fullmetal Alchemist"
+    assert is_episode is True
+    assert (season, episode, year) == (1, 1, None)
+
+    title, is_episode, season, episode, year = parse_video_name(
+        "Fullmetal Alchemist (2003) - 01 - Those Who Challenge The Sun.mkv"
+    )
+    assert title == "Fullmetal Alchemist"
+    assert is_episode is True
+    assert (season, episode, year) == (1, 1, 2003)
+
+
 def test_search_candidates_looks_up_episode_catalog_page(monkeypatch):
     import napi.catalog as catalog
 
@@ -109,12 +126,13 @@ def test_search_candidates_looks_up_episode_catalog_page(monkeypatch):
         if data is not None:
             assert b"queryString=Boardwalk+Empire" in data
             assert b"queryKind=1" in data
+            assert b"queryYear=2003" in data
             return search_html.encode("utf-8")
         return page_html.encode("utf-8")
 
     monkeypatch.setattr(catalog, "_download", fake_download)
 
-    candidates = search_candidates(movie_path)
+    candidates = search_candidates(movie_path, year=2003)
 
     assert calls[0][0] == catalog.CATALOG_SEARCH_URL
     assert calls[1][0].endswith("20753-boardwalk-empire-s01e01")
@@ -123,16 +141,17 @@ def test_search_candidates_looks_up_episode_catalog_page(monkeypatch):
 
 
 def test_catalog_search_helpers_preserve_episode_and_page_data():
-    movie_path = "Boardwalk Empire S01E02.mkv"
-    search_data = catalog_search_data(movie_path)
+    movie_path = "Fullmetal Alchemist - 01 - Those Who Challenge The Sun.mkv"
+    search_data = catalog_search_data(movie_path, year=2003)
     page_url = catalog_page_from_search_html(
         movie_path,
-        '<a class="movieTitleCat" href="/napisy-20753-boardwalk-empire">Boardwalk Empire</a>',
+        '<a class="movieTitleCat" href="/napisy-6802-stalowy-alchemik">Stalowy alchemik</a>',
     )
 
-    assert search_data["queryString"] == "Boardwalk Empire"
+    assert search_data["queryString"] == "Fullmetal Alchemist"
     assert search_data["queryKind"] == "1"
-    assert page_url.endswith("20753-boardwalk-empire-s01e02")
+    assert search_data["queryYear"] == "2003"
+    assert page_url.endswith("6802-stalowy-alchemik-s01e01")
 
 
 def test_sync_uses_matching_reference_cue_timestamps(tmp_path):
@@ -166,7 +185,17 @@ Fourth line
     changed = synchronize_subtitle_file(str(subtitle_path), [("embedded track", original)])
 
     assert changed is True
-    assert "00:00:10,000 --> 00:00:11,000" in subtitle_path.read_text(encoding="utf-8")
+    assert subtitle_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert "00:00:10,000 --> 00:00:11,000" in subtitle_path.read_text(encoding="utf-8-sig")
+
+
+def test_sync_reports_unalignable_subtitles(tmp_path):
+    subtitle_path = tmp_path / "candidate.srt"
+    subtitle = "1\n00:00:01,000 --> 00:00:02,000\nCandidate text\n"
+    subtitle_path.write_text(subtitle, encoding="utf-8")
+
+    assert synchronize_subtitle_file(str(subtitle_path), []) is None
+    assert subtitle_path.read_text(encoding="utf-8") == subtitle
 
 
 def test_append_signature_uses_last_end_plus_three_seconds_and_is_idempotent(tmp_path):
@@ -180,10 +209,11 @@ def test_append_signature_uses_last_end_plus_three_seconds_and_is_idempotent(tmp
     signature = "Synchro: <i>Bonaducci</i>"
 
     assert append_signature(str(subtitle_path), signature) is True
-    cues = parse_subtitles(subtitle_path.read_text(encoding="utf-8"))
+    assert subtitle_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    cues = parse_subtitles(subtitle_path.read_text(encoding="utf-8-sig"))
     assert (cues[-1].start, cues[-1].end, cues[-1].text) == (15, 20, signature)
     assert append_signature(str(subtitle_path), signature) is False
-    assert len(parse_subtitles(subtitle_path.read_text(encoding="utf-8"))) == 3
+    assert len(parse_subtitles(subtitle_path.read_text(encoding="utf-8-sig"))) == 3
 
 
 def test_english_image_subtitle_sync_skips_polish_translation(tmp_path, monkeypatch):
@@ -852,7 +882,7 @@ def test_main_falls_back_to_direct_catalog_when_browser_search_fails(tmp_path, m
     calls = []
 
     class FakeBrowserCatalog:
-        def search_candidates(self, _):
+        def search_candidates(self, _, year=None, catalog_url=None):
             raise CatalogError("Browser extension unavailable")
 
     class FakeNapi:
@@ -885,6 +915,146 @@ def test_main_falls_back_to_direct_catalog_when_browser_search_fails(tmp_path, m
 
     assert calls == ["original-hash", "c" * 32]
     assert target_path.read_text(encoding="utf-8") == "subtitle"
+
+
+def test_alternate_catalog_sources_continue_until_alignment_succeeds(tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Series.S01E01.mkv"
+    movie_path.write_bytes(b"video")
+    target_path = tmp_path / "Series.S01E01.srt"
+    current_subtitle = "1\n00:00:01,000 --> 00:00:02,000\nCurrent text\n"
+    bad_subtitle = "1\n00:00:01,000 --> 00:00:02,000\nUnalignable text\n"
+    good_subtitle = "1\n00:00:01,000 --> 00:00:02,000\nAligned text\n"
+    target_path.write_text(current_subtitle, encoding="utf-8")
+    subtitle_by_hash = {
+        "same": current_subtitle,
+        "bad": bad_subtitle,
+        "good": good_subtitle,
+        "unused": "1\n00:00:01,000 --> 00:00:02,000\nUnused text\n",
+    }
+    candidates = [SubtitleCandidate(movie_hash, 3600, 100, index) for index, movie_hash in enumerate(subtitle_by_hash)]
+    download_calls = []
+    alignment_attempts = []
+
+    class FakeNapi:
+        def download_subs(self, movie_hash, use_enc=None, lang="pol"):
+            download_calls.append(movie_hash)
+            source_path = tmp_path / (movie_hash + ".srt")
+            source_path.write_text(subtitle_by_hash[movie_hash], encoding="utf-8")
+            return "UTF-8", "UTF-8-SIG", str(source_path)
+
+        def move_subs(self, source, destination):
+            shutil.copyfile(source, destination)
+            os.remove(source)
+            return destination
+
+    def fake_sync(subtitle_path, *_args, **_kwargs):
+        with open(subtitle_path, "r", encoding="utf-8-sig") as subtitle_file:
+            text = subtitle_file.read()
+        alignment_attempts.append(text)
+        return False if text == good_subtitle else None
+
+    monkeypatch.setattr(cli, "NapiPy", FakeNapi)
+    monkeypatch.setattr(cli, "get_video_duration", lambda _: 3600)
+    monkeypatch.setattr(cli, "search_candidates", lambda *args, **kwargs: candidates)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
+
+    used_alternative = cli._try_alternative_catalog_subtitles(
+        str(movie_path),
+        str(target_path),
+        [("embedded: reference", "reference text")],
+        "pol",
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+    assert used_alternative is True
+    assert download_calls == ["same", "bad", "good"]
+    assert alignment_attempts == [bad_subtitle, good_subtitle]
+    assert target_path.read_text(encoding="utf-8-sig") == good_subtitle
+
+    preserved_path = tmp_path / "preserved.srt"
+    preserved_path.write_text(current_subtitle, encoding="utf-8")
+    monkeypatch.setattr(cli, "search_candidates", lambda *args, **kwargs: [candidates[1]])
+    assert (
+        cli._try_alternative_catalog_subtitles(
+            str(movie_path),
+            str(preserved_path),
+            [("embedded: reference", "reference text")],
+            "pol",
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        is False
+    )
+    assert preserved_path.read_text(encoding="utf-8") == current_subtitle
+
+
+def test_batch_retries_alternatives_after_alignment_failure(tmp_path, monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    movie_path = folder / "Episode.S01E01.mkv"
+    movie_path.write_bytes(b"video")
+    references = [("embedded: text stream", "reference text")]
+    retries = []
+
+    def fake_download(movie, _args, _browser_catalog):
+        movie_path.with_suffix(".srt").write_text("initial subtitle", encoding="utf-8")
+        return cli.EXIT_CODE_OK
+
+    def fake_retry(*args):
+        retries.append(args)
+        return False
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(folder),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            year=2003,
+            browser_catalog=False,
+            no_sync=False,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_download_batch_movie", fake_download)
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: references)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli, "_try_alternative_catalog_subtitles", fake_retry)
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert len(retries) == 1
+    assert retries[0][0] == str(movie_path)
+    assert retries[0][2] == references
+    assert retries[0][7] == 2003
 
 
 def test_main_reads_sync_references_while_downloading(tmp_path, monkeypatch):
@@ -958,7 +1128,8 @@ def test_main_can_save_without_timestamp_synchronization(tmp_path, monkeypatch):
 
     cli.main(str(movie_path), subtitles_path=str(target_path), sync_subtitles=False)
 
-    assert target_path.read_text(encoding="utf-8") == (
+    assert target_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert target_path.read_text(encoding="utf-8-sig") == (
         "1\n00:01:26,295 --> 00:01:29,881\n<i>Zażółć</i>\n<i>gęślą</i>\n"
     )
 
@@ -972,7 +1143,13 @@ def test_main_converts_mpl2_subtitles_before_saving(tmp_path, monkeypatch, caplo
     movie_path.write_bytes(b"video")
     target_path = tmp_path / "Example.srt"
     downloaded_path = tmp_path / "downloaded.txt"
-    downloaded_path.write_text("[10][25]First line|Second line\n", encoding="utf-8")
+    downloaded_path.write_text(
+        "[10][25]First line|Second line\n"
+        "[30][35]Subtitles downloaded\n"
+        "[40][45]Download Movie Subtitles\n"
+        "[50][55]Visit WWW.NapiProjekt.pl\n",
+        encoding="utf-8",
+    )
     downloaded_languages = []
 
     class FakeNapi:
@@ -1006,7 +1183,8 @@ def test_main_converts_mpl2_subtitles_before_saving(tmp_path, monkeypatch, caplo
         lang="eng",
     )
 
-    assert target_path.read_text(encoding="utf-8") == (
+    assert target_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert target_path.read_text(encoding="utf-8-sig") == (
         "1\n00:00:01,000 --> 00:00:02,500\nFirst line\nSecond line\n\n"
         "2\n00:00:05,500 --> 00:00:10,500\nSynchro: <i>Bonaducci</i>\n"
     )
@@ -1056,7 +1234,8 @@ def test_main_uses_language_matched_source_subtitle_without_downloading(tmp_path
     cli.main(str(movie_path), src=str(source_directory), lang="eng")
 
     saved_subtitle = tmp_path / "The.Office.S01E01.srt"
-    assert saved_subtitle.read_text(encoding="utf-8") == "1\n00:00:01,000 --> 00:00:02,000\nEnglish text\n"
+    assert saved_subtitle.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert saved_subtitle.read_text(encoding="utf-8-sig") == "1\n00:00:01,000 --> 00:00:02,000\nEnglish text\n"
 
 
 def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_videos(tmp_path, monkeypatch, caplog):
@@ -1105,6 +1284,7 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
         suffix=None,
         src=None,
         lang="pol",
+        year=None,
         debug=False,
         ocr_concurrency=1,
         defer_sync=False,
@@ -1128,6 +1308,7 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
             hash=None,
             from_enc=None,
             catalog_url=None,
+            year=None,
             browser_catalog=True,
             no_sync=False,
             signature=None,
@@ -1472,6 +1653,48 @@ def test_browser_catalog_is_enabled_by_default_and_can_be_disabled(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["napi-py", "--no-browser-catalog", "Example.mkv"])
     assert cli._parse_args().browser_catalog is False
 
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--year", "2003", "Example.mkv"])
+    assert cli._parse_args().year == 2003
+
+
+def test_directory_accepts_a_shared_catalog_url(tmp_path, monkeypatch):
+    import sys
+
+    import napi.main as cli
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    (folder / "Episode.S01E01.mkv").write_bytes(b"video")
+    catalog_url = "https://www.napiprojekt.pl/napisy1,1,1-dla-6802-series"
+    captured = []
+
+    browser_instances = []
+
+    class FakeBrowserCatalog:
+        def __init__(self):
+            browser_instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+    def fake_process_batch(video_jobs, args, browser_catalog):
+        captured.append((video_jobs, args.catalog_url, browser_catalog))
+        return cli.EXIT_CODE_OK
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--catalog-url", catalog_url, str(folder)])
+    monkeypatch.setattr(cli, "NapiprojektBrowserCatalog", FakeBrowserCatalog)
+    monkeypatch.setattr(cli, "_process_batch_pipeline", fake_process_batch)
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert captured[0][0] == [(str(folder / "Episode.S01E01.mkv"), None)]
+    assert captured[0][1:] == (catalog_url, browser_instances[0])
+
 
 def test_output_and_signature_options_are_parsed(monkeypatch):
     import sys
@@ -1753,11 +1976,29 @@ def test_browser_catalog_resumes_visible_catalog_and_prompts_only_once(monkeypat
     catalog._bridge = FakeBridge()
     monkeypatch.setattr(NapiprojektBrowserCatalog, "_wait_for_user", staticmethod(lambda: prompts.append(True)))
 
-    catalog.search_candidates("Boardwalk Empire S01 E01.mkv")
+    catalog.search_candidates("Boardwalk Empire S01 E01.mkv", year=2003)
     catalog.search_candidates("Boardwalk Empire S01 E02.mkv")
 
     assert len(prompts) == 1
+    assert jobs[0]["form"]["queryYear"] == "2003"
     assert "resume_page_url" not in jobs[0]
     assert jobs[1]["resume_page_url"] == first_page
     assert "resume_page_url" not in jobs[2]
     assert jobs[3]["resume_page_url"] == second_page
+
+
+def test_browser_catalog_passes_specific_page_to_extension():
+    from napi.browser_catalog import NapiprojektBrowserCatalog
+
+    catalog_url = "https://www.napiprojekt.pl/napisy1,1,1-dla-6802-series"
+    jobs = []
+
+    class FakeBridge:
+        def request(self, job):
+            jobs.append(job)
+            return {"status": "ok", "candidates": []}
+
+    catalog = NapiprojektBrowserCatalog()
+    catalog._bridge = FakeBridge()
+    assert catalog.search_candidates("Series S01E01.mkv", catalog_url=catalog_url) == []
+    assert jobs[0]["catalog_url"] == catalog_url

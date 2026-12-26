@@ -94,11 +94,20 @@ def parse_video_name(movie_path: str) -> Tuple[str, bool, Optional[int], Optiona
             None,
         )
 
+    anime_episode = re.search(r"\s+[-–—]\s+(\d{1,3})\s+[-–—]\s+", name)
+    if anime_episode:
+        title = name[: anime_episode.start()]
+        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", title)
+        year = int(year_match.group(1)) if year_match else None
+        if year_match:
+            title = title[: year_match.start()].rstrip(" ([")
+        return _clean_title(title), True, 1, int(anime_episode.group(1)), year
+
     title = name
     year = None
     year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
     if year_match:
-        title = name[: year_match.start()]
+        title = name[: year_match.start()].rstrip(" ([")
         year = int(year_match.group(1))
     return _clean_title(title), False, None, None, year
 
@@ -127,15 +136,16 @@ def _download(url: str, data: Optional[bytes] = None) -> bytes:
         raise CatalogError("Napiprojekt catalog request failed: {}".format(error.reason)) from error
 
 
-def catalog_search_data(movie_path: str) -> Dict[str, str]:
-    title, is_episode, season, episode, year = parse_video_name(movie_path)
+def catalog_search_data(movie_path: str, year: Optional[int] = None) -> Dict[str, str]:
+    title, is_episode, season, episode, parsed_year = parse_video_name(movie_path)
     if not title:
         raise CatalogError("Could not infer a title from the video filename")
 
+    search_year = year if year is not None else parsed_year
     return {
         "queryString": title,
         "queryKind": "1" if is_episode else "2",
-        "queryYear": str(year) if year else "",
+        "queryYear": str(search_year) if search_year is not None else "",
         "associate": "",
     }
 
@@ -155,8 +165,8 @@ def catalog_page_from_search_html(movie_path: str, html: str) -> str:
     return page_url
 
 
-def _find_catalog_page(movie_path: str) -> str:
-    form = parse.urlencode(catalog_search_data(movie_path)).encode("utf-8")
+def _find_catalog_page(movie_path: str, year: Optional[int] = None) -> str:
+    form = parse.urlencode(catalog_search_data(movie_path, year=year)).encode("utf-8")
     search_html = _download(CATALOG_SEARCH_URL, data=form).decode("utf-8", errors="replace")
     return catalog_page_from_search_html(movie_path, search_html)
 
@@ -233,14 +243,20 @@ def _catalog_candidates(html: str) -> List[SubtitleCandidate]:
     return candidates
 
 
-def search_candidates(movie_path: str, catalog_url: Optional[str] = None) -> List[SubtitleCandidate]:
+def validate_catalog_url(catalog_url: str) -> None:
+    parsed_url = urlparse(catalog_url)
+    if parsed_url.scheme != "https" or parsed_url.hostname not in ("napiprojekt.pl", "www.napiprojekt.pl"):
+        raise CatalogError("Catalog URL must be an HTTPS Napiprojekt page")
+
+
+def search_candidates(
+    movie_path: str, catalog_url: Optional[str] = None, year: Optional[int] = None
+) -> List[SubtitleCandidate]:
     if catalog_url:
-        parsed_url = urlparse(catalog_url)
-        if parsed_url.scheme != "https" or parsed_url.hostname not in ("napiprojekt.pl", "www.napiprojekt.pl"):
-            raise CatalogError("Catalog URL must be an HTTPS Napiprojekt page")
+        validate_catalog_url(catalog_url)
         page_url = catalog_url
     else:
-        page_url = _find_catalog_page(movie_path)
+        page_url = _find_catalog_page(movie_path, year=year)
 
     html = _download(page_url).decode("utf-8", errors="replace")
     candidates = _catalog_candidates(html)

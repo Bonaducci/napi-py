@@ -41,6 +41,15 @@ function sendResult(result) {
   }
 }
 
+function isNapiprojektUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && ["napiprojekt.pl", "www.napiprojekt.pl"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 async function getNapiprojektTab() {
   const tabs = await chrome.tabs.query({ url: "https://www.napiprojekt.pl/*" });
   let tab = tabs.find((candidate) => candidate.id === activeTabId) || tabs[0];
@@ -67,7 +76,8 @@ async function openCatalogPage(tabId, pageUrl) {
   if (
     !current ||
     current.origin !== expected.origin ||
-    normalizedPath(current.pathname) !== normalizedPath(expected.pathname)
+    normalizedPath(current.pathname) !== normalizedPath(expected.pathname) ||
+    current.search !== expected.search
   ) {
     await chrome.tabs.update(tabId, { url: expected.href });
     await waitForTabComplete(tabId);
@@ -84,11 +94,7 @@ async function runJob(job) {
     return;
   }
   const tabId = await getNapiprojektTab();
-  if (
-    typeof job.resume_page_url === "string" &&
-    typeof job.catalog_page_prefix === "string" &&
-    job.resume_page_url.startsWith(job.catalog_page_prefix)
-  ) {
+  if (typeof job.resume_page_url === "string" && isNapiprojektUrl(job.resume_page_url)) {
     await openCatalogPage(tabId, job.resume_page_url);
   }
   const execution = await chrome.scripting.executeScript({
@@ -184,6 +190,65 @@ async function searchInPage(job) {
   };
 
   try {
+    if (job.catalog_url) {
+      const requestedUrl = new URL(job.catalog_url);
+      if (
+        requestedUrl.protocol !== "https:" ||
+        !["napiprojekt.pl", "www.napiprojekt.pl"].includes(requestedUrl.hostname)
+      ) {
+        return { request_id: job.request_id, status: "error", message: "Invalid Napiprojekt catalog URL" };
+      }
+      if (requestedUrl.hostname === "napiprojekt.pl") {
+        requestedUrl.hostname = "www.napiprojekt.pl";
+      }
+      const catalogUrl = requestedUrl.href;
+      const currentUrl = new URL(location.href);
+      const normalizedPath = (pathname) => pathname.replace(/\/+$/, "") || "/";
+      if (
+        currentUrl.origin === requestedUrl.origin &&
+        normalizedPath(currentUrl.pathname) === normalizedPath(requestedUrl.pathname) &&
+        currentUrl.search === requestedUrl.search
+      ) {
+        const pageText = document.body ? document.body.innerText : "";
+        if (looksLikeChallenge(pageText)) {
+          return {
+            request_id: job.request_id,
+            status: "verification",
+            message: "Napiprojekt catalog page is showing a verification challenge",
+            resume_page_url: catalogUrl
+          };
+        }
+        return {
+          request_id: job.request_id,
+          status: "ok",
+          candidates: parseCandidates(document.documentElement.outerHTML)
+        };
+      }
+
+      const catalog = await fetchText(catalogUrl);
+      const candidates = parseCandidates(catalog.text);
+      if ((catalog.status === 403 || looksLikeChallenge(catalog.text)) && candidates.length === 0) {
+        setTimeout(() => location.assign(catalogUrl), 100);
+        return {
+          request_id: job.request_id,
+          status: "verification",
+          message:
+            catalog.status === 403
+              ? "Napiprojekt catalog request returned HTTP 403"
+              : "Napiprojekt catalog response contains verification text (HTTP " + catalog.status + ")",
+          resume_page_url: catalogUrl
+        };
+      }
+      if (catalog.status >= 400 && candidates.length === 0) {
+        return {
+          request_id: job.request_id,
+          status: "error",
+          message: "Napiprojekt catalog page returned HTTP " + catalog.status
+        };
+      }
+      return { request_id: job.request_id, status: "ok", candidates };
+    }
+
     if (job.resume_page_url) {
       const expected = new URL(job.resume_page_url);
       const prefix = new URL(job.catalog_page_prefix);
