@@ -14,6 +14,7 @@ CLI tool for downloading and synchronizing subtitles from napiprojekt.pl, fork o
 - Use `--signature "Synchro: <i>Bonaducci</i>"` to append that text 3 seconds after the last cue, displayed for 5 seconds.
 - Use `--src PATH` to convert and synchronize an existing subtitle file instead of downloading; a directory is searched for matching subtitle names. With `--src` and a video directory, matching subtitle files are selected for each video.
 - Use `--lang eng` to request English subtitles and align them as English; `pol` is the default.
+- Each file starts with a prominent INFO header followed by lower-priority PROGRESS updates. Use `--debug` for additional implementation-level details.
 - Use `--no-sync` to save the downloaded timestamps unchanged, for example `napi-py --hash HASH --no-sync MyMovie.mkv`.
 - `napi-py "D:\Videos\Boardwalk Empire S01"` recursively downloads subtitles for videos that are missing one and re-synchronizes existing `<video name>.srt` files. It uses the browser extension/native host by default; use `--no-browser-catalog` to search Napiprojekt directly instead. `--browser-catalog` remains accepted for compatibility.
 - If no exact file-hash match exists, the tool searches the Napiprojekt catalog using the video filename, filters candidates to within 45 seconds or 1% of the video runtime, then prefers the closest runtime with download count as a tie-breaker. Use `--catalog-url URL` to search a specific Napiprojekt title page instead.

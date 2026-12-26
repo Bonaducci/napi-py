@@ -138,14 +138,17 @@ def test_output_subtitles_use_utf8_for_polish_characters():
 def test_info_and_warning_log_messages_are_colored():
     import logging
 
-    from napi.main import _ColorFormatter
+    from napi.main import PROGRESS_LEVEL, _ColorFormatter
 
     formatter = _ColorFormatter(color_enabled=True)
     info = logging.LogRecord("test", logging.INFO, "", 0, "Downloading", (), None)
+    progress = logging.LogRecord("test", PROGRESS_LEVEL, "", 0, "Saved subtitle", (), None)
     warning = logging.LogRecord("test", logging.WARNING, "", 0, "Catalog unavailable", (), None)
 
-    assert "\x1b[32mINFO\x1b[0m" in formatter.format(info)
-    assert "\x1b[32mDownloading\x1b[0m" in formatter.format(info)
+    assert "\x1b[1;36mINFO\x1b[0m" in formatter.format(info)
+    assert "\x1b[1;36mDownloading\x1b[0m" in formatter.format(info)
+    assert "\x1b[32mPROGRESS\x1b[0m" in formatter.format(progress)
+    assert "\x1b[32mSaved subtitle\x1b[0m" in formatter.format(progress)
     assert "\x1b[33mWARNING\x1b[0m" in formatter.format(warning)
     assert "\x1b[33mCatalog unavailable\x1b[0m" in formatter.format(warning)
 

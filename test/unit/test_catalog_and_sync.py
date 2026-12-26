@@ -635,8 +635,9 @@ def test_main_uses_language_matched_source_subtitle_without_downloading(tmp_path
     assert saved_subtitle.read_text(encoding="utf-8") == "1\n00:00:01,000 --> 00:00:02,000\nEnglish text\n"
 
 
-def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_videos(tmp_path, monkeypatch):
+def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_videos(tmp_path, monkeypatch, caplog):
     import argparse
+    import logging
 
     import napi.main as cli
 
@@ -672,6 +673,7 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
         suffix=None,
         src=None,
         lang="pol",
+        debug=False,
     ):
         processed.append((movie_path, browser_catalog))
 
@@ -695,11 +697,13 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
             suffix=None,
             src=None,
             lang="pol",
+            debug=False,
         ),
     )
     monkeypatch.setattr(cli, "NapiprojektBrowserCatalog", FakeBrowserCatalog)
     monkeypatch.setattr(cli, "main", fake_main)
     monkeypatch.setattr(cli, "read_reference_subtitles", fake_read_references)
+    caplog.set_level(logging.INFO)
 
     try:
         cli.cli_main()
@@ -709,6 +713,9 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
     assert [item[0] for item in processed] == [str(first), str(second)]
     assert all(item[1] is browser_instances[0] for item in processed)
     assert rechecked == [str(skipped)]
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.INFO] == [
+        "Processing existing subtitles for Episode 1.mkv\nTitle: Episode 1"
+    ]
 
 
 def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeypatch):
@@ -738,6 +745,7 @@ def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeyp
             suffix=None,
             src=None,
             lang="pol",
+            debug=False,
         ),
     )
     monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path)])
@@ -782,6 +790,7 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
             "existing-subs",
             "--lang",
             "eng",
+            "--debug",
             "Example.mkv",
         ],
     )
@@ -792,6 +801,42 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
     assert args.suffix == "pol"
     assert args.src == "existing-subs"
     assert args.lang == "eng"
+    assert args.debug is True
+
+
+def test_cli_selects_progress_or_debug_logging_level(monkeypatch):
+    import argparse
+    import logging
+
+    import napi.main as cli
+
+    args = argparse.Namespace(
+        movie_path="Example.mkv",
+        target=None,
+        hash=None,
+        catalog_url=None,
+        browser_catalog=False,
+        from_enc=None,
+        no_sync=False,
+        signature=None,
+        subdir=False,
+        suffix=None,
+        src=None,
+        lang="pol",
+        debug=False,
+    )
+    configured_levels = []
+    monkeypatch.setattr(cli, "_parse_args", lambda: args)
+    monkeypatch.setattr(cli, "setup_logger", configured_levels.append)
+    monkeypatch.setattr(cli, "main", lambda *args, **kwargs: None)
+
+    for debug, expected_level in ((False, cli.PROGRESS_LEVEL), (True, logging.DEBUG)):
+        args.debug = debug
+        with pytest.raises(SystemExit) as exit_info:
+            cli.cli_main()
+
+        assert exit_info.value.code == cli.EXIT_CODE_OK
+        assert configured_levels[-1] == expected_level
 
 
 def test_sync_prefers_translated_ocr_text_over_image_timestamp_fit(tmp_path, monkeypatch):
@@ -874,6 +919,27 @@ Load it up.
     rendered = parse_subtitles(subtitle_path.read_text(encoding="utf-8"))
     assert [cue.start for cue in rendered] == pytest.approx([10, 20, 30, 40])
     assert [cue.text for cue in rendered] == [cue.text for cue in parse_subtitles(candidate_text)]
+
+
+def test_argos_language_discovery_info_is_suppressed(caplog):
+    import logging
+
+    from napi.subtitle_sync import _get_installed_translation_languages
+
+    argos_logger = logging.getLogger("argostranslate.utils")
+    previous_level = argos_logger.level
+
+    class FakeTranslate:
+        def get_installed_languages(self):
+            assert argos_logger.getEffectiveLevel() >= logging.WARNING
+            argos_logger.info("('get_installed_languages',)")
+            return ["en"]
+
+    with caplog.at_level(logging.INFO):
+        assert _get_installed_translation_languages(FakeTranslate()) == ["en"]
+
+    assert argos_logger.level == previous_level
+    assert "('get_installed_languages',)" not in caplog.text
 
 
 def test_default_subtitle_path_is_next_to_movie_with_srt_extension(tmp_path):

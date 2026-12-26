@@ -21,6 +21,7 @@ from napi.catalog import (
     search_candidates,
 )
 from napi.encoding import decode_subs, encode_subs
+from napi.logging_utils import PROGRESS_LEVEL
 from napi.store_subs import get_target_path_for_subtitle
 from napi.subtitle_format import convert_subtitle_to_srt, is_microdvd_subtitle, normalize_legacy_italics
 from napi.subtitle_sync import append_signature, read_reference_subtitles, synchronize_subtitle_file
@@ -59,7 +60,11 @@ SUBTITLE_EXTENSIONS = {
 
 
 class _ColorFormatter(logging.Formatter):
-    COLORS = {logging.INFO: "\x1b[32m", logging.WARNING: "\x1b[33m"}
+    COLORS = {
+        PROGRESS_LEVEL: "\x1b[32m",
+        logging.INFO: "\x1b[1;36m",
+        logging.WARNING: "\x1b[33m",
+    }
     RESET = "\x1b[0m"
 
     def __init__(self, color_enabled: bool) -> None:
@@ -78,10 +83,13 @@ class _ColorFormatter(logging.Formatter):
         return "{} | {}{}{} | {}{}{}".format(timestamp, color, level, self.RESET, color, message, self.RESET)
 
 
-def setup_logger(level: int = logging.INFO) -> None:
-    handler = logging.StreamHandler()
-    handler.setFormatter(_ColorFormatter(sys.stderr.isatty()))
-    logging.basicConfig(handlers=[handler], level=level)
+def setup_logger(level: int = PROGRESS_LEVEL) -> None:
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(_ColorFormatter(sys.stderr.isatty()))
+        root_logger.addHandler(handler)
+    root_logger.setLevel(level)
     logging.Formatter.converter = time.gmtime
 
 
@@ -128,6 +136,7 @@ def _parse_args() -> argparse.Namespace:
         default="pol",
         help="Subtitle language to download/use for alignment (default: pol)",
     )
+    parser.add_argument("--debug", action="store_true", help="Show detailed DEBUG logging")
     parser.add_argument(
         "--hash",
         type=str,
@@ -179,6 +188,16 @@ def _collect_video_files(folder_path: str) -> List[str]:
             if path.splitext(filename)[1].lower() in VIDEO_EXTENSIONS:
                 movie_paths.append(path.join(current_path, filename))
     return movie_paths
+
+
+def _video_details(movie_path: str) -> str:
+    title, _, season, episode, year = parse_video_name(movie_path)
+    details = "Title: {}".format(title)
+    if season is not None and episode is not None:
+        details += " | Episode: S{:02d}E{:02d}".format(season, episode)
+    elif year is not None:
+        details += " | Year: {}".format(year)
+    return details
 
 
 def _resolve_source_subtitle(src: str, movie_path: str, language: str) -> str:
@@ -273,12 +292,7 @@ def main(
             use_hash = use_hash.partition("napiprojekt:")[-1]
         try:
             napi_client = NapiPy()
-            title, _, season, episode, year = parse_video_name(movie_path)
-            details = "Title: {}".format(title)
-            if season is not None and episode is not None:
-                details += " | Episode: S{:02d}E{:02d}".format(season, episode)
-            elif year is not None:
-                details += " | Year: {}".format(year)
+            details = _video_details(movie_path)
             if src is None:
                 movie_hash = use_hash or napi_client.calc_hash(movie_path)
                 log.info(
@@ -313,7 +327,8 @@ def main(
                         "Napiprojekt did not expose download counts; using runtime closeness to rank candidates"
                     )
                 for candidate in rank_candidates_by_duration(candidates, video_duration):
-                    log.debug(
+                    log.log(
+                        PROGRESS_LEVEL,
                         "Trying catalog subtitle %s (%s downloads, %s seconds)",
                         candidate.movie_hash,
                         candidate.downloads if candidate.downloads is not None else "unknown",
@@ -333,9 +348,13 @@ def main(
                     with open(tmp_file, "w", encoding="utf-8", newline="\n") as subtitle_file:
                         subtitle_file.write(converted_subtitles)
                     if subtitle_format == "MicroDVD" and frame_rate is not None:
-                        log.debug("Converted frame-based subtitles to SRT using the video's %.3f fps", frame_rate)
+                        log.log(
+                            PROGRESS_LEVEL,
+                            "Converted frame-based subtitles to SRT using the video's %.3f fps",
+                            frame_rate,
+                        )
                     elif subtitle_format != "SubRip/WebVTT":
-                        log.debug("Converted %s subtitles to SRT", subtitle_format)
+                        log.log(PROGRESS_LEVEL, "Converted %s subtitles to SRT", subtitle_format)
                 else:
                     log.warning("Downloaded subtitle format is not recognized; saving without format conversion")
                 if sync_subtitles:
@@ -343,17 +362,17 @@ def main(
                     if references:
                         synchronize_subtitle_file(tmp_file, references, movie_path=movie_path, language=lang)
                     else:
-                        log.debug("No original subtitle tracks found; skipping timestamp synchronization")
+                        log.log(PROGRESS_LEVEL, "No original subtitle tracks found; skipping timestamp synchronization")
                 else:
-                    log.debug("Skipping timestamp synchronization (--no-sync)")
+                    log.log(PROGRESS_LEVEL, "Skipping timestamp synchronization (--no-sync)")
                 if signature is not None and append_signature(tmp_file, signature):
-                    log.debug("Appended subtitle signature")
+                    log.log(PROGRESS_LEVEL, "Appended subtitle signature")
                 subs_path = (
                     napi_client.move_subs(tmp_file, subtitles_path)
                     if subtitles_path
                     else napi_client.move_subs_to_movie(tmp_file, movie_path)
                 )
-                log.debug("Saved subs ({} -> {}) in {}".format(src_enc, tgt_src, subs_path))
+                log.log(PROGRESS_LEVEL, "Saved subs ({} -> {}) in {}".format(src_enc, tgt_src, subs_path))
             else:
                 log.error("No suitable subtitle was found on Napiprojekt")
                 exit(EXIT_SUBS_NOT_FOUND)
@@ -370,10 +389,10 @@ def main(
 
 
 def cli_main():
-    setup_logger()
     log = logging.getLogger()
     try:
         args = _parse_args()
+        setup_logger(logging.DEBUG if args.debug else PROGRESS_LEVEL)
         if path.isdir(args.movie_path):
             if args.target or args.hash or args.catalog_url:
                 raise ValueError("--target, --hash, and --catalog-url are only supported for a single video file")
@@ -389,24 +408,46 @@ def cli_main():
                 if path.exists(subtitle_path) and args.src is None:
                     try:
                         if args.no_sync:
-                            log.debug("Skipping synchronization for existing subtitle (--no-sync): %s", movie_path)
+                            if args.signature is not None:
+                                log.info(
+                                    "Processing existing subtitles for %s\n%s",
+                                    path.basename(movie_path),
+                                    _video_details(movie_path),
+                                )
+                            log.log(
+                                PROGRESS_LEVEL,
+                                "Skipping synchronization for existing subtitle (--no-sync): %s",
+                                movie_path,
+                            )
                         else:
-                            log.debug("Rechecking synchronization for existing subtitle: %s", movie_path)
+                            log.info(
+                                "Processing existing subtitles for %s\n%s",
+                                path.basename(movie_path),
+                                _video_details(movie_path),
+                            )
+                            log.log(
+                                PROGRESS_LEVEL,
+                                "Rechecking synchronization for existing subtitle: %s",
+                                movie_path,
+                            )
                             references = read_reference_subtitles(movie_path)
                             if references:
                                 synchronize_subtitle_file(
                                     subtitle_path, references, movie_path=movie_path, language=args.lang
                                 )
                             else:
-                                log.debug("No original subtitle tracks found; leaving existing subtitle unchanged")
+                                log.log(
+                                    PROGRESS_LEVEL,
+                                    "No original subtitle tracks found; leaving existing subtitle unchanged",
+                                )
                         if args.signature is not None and append_signature(subtitle_path, args.signature):
-                            log.debug("Appended subtitle signature")
+                            log.log(PROGRESS_LEVEL, "Appended subtitle signature")
                     except (OSError, subprocess.SubprocessError, ValueError) as error:
                         log.error("Could not update existing subtitle for %s: %s", movie_path, error)
                 else:
                     pending_paths.append(movie_path)
             if not pending_paths:
-                log.debug("No videos need subtitles")
+                log.log(PROGRESS_LEVEL, "No videos need subtitles")
                 exit(EXIT_CODE_OK)
 
             browser_context = (

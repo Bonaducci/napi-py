@@ -11,6 +11,7 @@ from statistics import median
 from typing import Dict, List, Optional, Tuple
 
 from napi.encoding import decode_subs
+from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 
 log = logging.getLogger(__name__)
@@ -230,6 +231,16 @@ class _SingleSentenceBoundary:
         return [text] if text.strip() else []
 
 
+def _get_installed_translation_languages(translate_module):
+    argos_logger = logging.getLogger("argostranslate.utils")
+    previous_log_level = argos_logger.level
+    argos_logger.setLevel(logging.WARNING)
+    try:
+        return translate_module.get_installed_languages()
+    finally:
+        argos_logger.setLevel(previous_log_level)
+
+
 def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
     try:
         package = importlib.import_module("argostranslate.package")
@@ -241,7 +252,7 @@ def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
 
     request_error = requests.exceptions.RequestException
     try:
-        languages = translate.get_installed_languages()
+        languages = _get_installed_translation_languages(translate)
         source_language = next((language for language in languages if language.code == "pl"), None)
         target_language = next((language for language in languages if language.code == "en"), None)
         translator = (
@@ -257,9 +268,9 @@ def _translate_polish_candidate(candidate: List[Cue]) -> Optional[List[Cue]]:
             if model is None:
                 log.warning("No local Polish-to-English translation model is available")
                 return None
-            log.debug("Downloading the local Polish-to-English translation model")
+            log.log(PROGRESS_LEVEL, "Downloading the local Polish-to-English translation model")
             package.install_from_path(model.download())
-            languages = translate.get_installed_languages()
+            languages = _get_installed_translation_languages(translate)
             source_language = next((language for language in languages if language.code == "pl"), None)
             target_language = next((language for language in languages if language.code == "en"), None)
             translator = (
@@ -394,9 +405,14 @@ def _read_ocr_reference(movie_path: str, translated_candidate: List[Cue]) -> Opt
         transform = _estimate_text_transform(ocr_cues, translated_candidate)
         minimum_matches = max(3, int(min(len(ocr_cues), len(translated_candidate)) * 0.05))
         if transform is None or transform[2] < minimum_matches:
-            log.debug("OCR text from stream %s did not match enough translated subtitle cues", stream_index)
+            log.log(
+                PROGRESS_LEVEL,
+                "OCR text from stream %s did not match enough translated subtitle cues",
+                stream_index,
+            )
             continue
-        log.debug(
+        log.log(
+            PROGRESS_LEVEL,
             "OCR matched %s translated subtitle cues against embedded stream %s",
             transform[2],
             stream_index,
@@ -558,7 +574,7 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
                 frame_timestamps[stream_index] = _read_subtitle_frame_starts(ffprobe, movie_path, stream_index)
             times = frame_timestamps[stream_index]
             if times:
-                log.debug("Using embedded image subtitle start times for %s", description)
+                log.log(PROGRESS_LEVEL, "Using embedded image subtitle start times for %s", description)
                 subtitles.append(
                     ("{} (image subtitle start times)".format(description), _render_subtitle_frame_starts(times))
                 )
@@ -687,7 +703,8 @@ def synchronize_subtitle_file(
 
     name, reference = last_alignment
     if abs(total_scale - 1.0) < 0.001 and abs(total_offset) < 1.0:
-        log.debug(
+        log.log(
+            PROGRESS_LEVEL,
             "Downloaded subtitle timestamps already match %s (scale %.5f, offset %.2f seconds, %d alignment matches)",
             name,
             total_scale,
@@ -704,7 +721,8 @@ def synchronize_subtitle_file(
     )
     with open(subtitle_path, "w", encoding="utf-8", newline="\n") as subtitle_file:
         subtitle_file.write(_render_subtitles(candidate, total_scale, total_offset))
-    log.debug(
+    log.log(
+        PROGRESS_LEVEL,
         "Synchronized subtitle to %s (scale %.5f, offset %.2f seconds, %d alignment matches, %d matched starts; "
         "%d candidate and %d reference starts unmatched)",
         name,

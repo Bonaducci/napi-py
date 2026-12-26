@@ -15,6 +15,7 @@ from napi.catalog import (
     parse_video_name,
     rank_candidates,
 )
+from napi.logging_utils import PROGRESS_LEVEL
 
 log = logging.getLogger(__name__)
 VERIFICATION_TIMEOUT_SECONDS = 7
@@ -104,8 +105,11 @@ class NapiprojektBrowserCatalog:
             if not isinstance(downloads, int):
                 downloads = None
             candidates.append(SubtitleCandidate(movie_hash, duration, downloads, order))
-        log.debug(
-            "Napiprojekt browser returned %s subtitle candidates for %s", len(candidates), os.path.basename(movie_path)
+        log.log(
+            PROGRESS_LEVEL,
+            "Napiprojekt browser returned %s subtitle candidates for %s",
+            len(candidates),
+            os.path.basename(movie_path),
         )
         return rank_candidates(candidates)
 
