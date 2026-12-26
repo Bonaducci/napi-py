@@ -6,12 +6,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from statistics import median
 from threading import Lock
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from napi.catalog import parse_video_name
 from napi.encoding import decode_subs
@@ -28,6 +29,60 @@ MIN_SYNC_SCALE = 0.95
 MAX_SYNC_SCALE = 1.05
 START_MATCH_TOLERANCE_SECONDS = 2.5
 BITMAP_SUBTITLE_CODECS = {"dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle", "xsub"}
+UNKNOWN_TRACK_LANGUAGES = {"", "mis", "mul", "und", "unknown", "zxx"}
+ENGLISH_SAMPLE_WORDS = {
+    "and",
+    "are",
+    "because",
+    "been",
+    "but",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "he",
+    "her",
+    "him",
+    "his",
+    "how",
+    "if",
+    "into",
+    "is",
+    "it",
+    "its",
+    "not",
+    "of",
+    "on",
+    "our",
+    "said",
+    "she",
+    "that",
+    "the",
+    "their",
+    "them",
+    "there",
+    "they",
+    "this",
+    "to",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "who",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
+}
 
 
 def _video_label(movie_path: str) -> str:
@@ -348,6 +403,7 @@ def _ocr_worker_count(concurrent_jobs: int) -> int:
 class OcrTrackBatch:
     directory: tempfile.TemporaryDirectory[str]
     sup_paths: Dict[int, str]
+    sample_streams: Set[int] = field(default_factory=set)
 
     def cleanup(self) -> None:
         self.directory.cleanup()
@@ -371,6 +427,66 @@ def _pgsrip_python(movie_path: Optional[str] = None) -> str:
 
     log.warning("%sConfigured GPU OCR interpreter is unavailable; using the current Python environment", prefix)
     return sys.executable
+
+
+def _is_english_track(stream: Dict) -> Optional[bool]:
+    tags = stream.get("tags") or {}
+    language = str(tags.get("language") or "").strip().casefold().replace("_", "-")
+    primary_language = language.split("-", 1)[0]
+    if primary_language in ("en", "eng") or language == "english":
+        return True
+    if language and language not in UNKNOWN_TRACK_LANGUAGES:
+        return False
+
+    title = str(tags.get("title") or "").casefold()
+    if re.search(r"(?<![a-z])(?:eng|english)(?![a-z])", title):
+        return True
+    return None
+
+
+def _sample_is_clearly_non_english(text: str) -> bool:
+    letters = [character for character in text if character.isalpha()]
+    if len(letters) < 12:
+        return False
+
+    non_latin_letters = sum("LATIN" not in unicodedata.name(character, "") for character in letters)
+    if non_latin_letters / len(letters) >= 0.5:
+        return True
+
+    words = re.findall(r"[a-z]+", text.casefold())
+    return len(words) >= 24 and not ENGLISH_SAMPLE_WORDS.intersection(words)
+
+
+def _sample_ocr_tracks(movie_path: str, extracted_tracks: OcrTrackBatch, pgsrip_python: str) -> Dict[int, str]:
+    prefix = _video_log_prefix(movie_path)
+    tracks = [
+        (stream_index, sup_path)
+        for stream_index, sup_path in extracted_tracks.sup_paths.items()
+        if stream_index in extracted_tracks.sample_streams and os.path.isfile(sup_path)
+    ]
+    if not tracks:
+        return {}
+
+    command = [pgsrip_python, "-m", "napi.pgsrip_runner", "probe", "--workers", "1"]
+    command.extend("{}={}".format(stream_index, sup_path) for stream_index, sup_path in tracks)
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=120,
+        )
+        samples = json.loads(result.stdout)
+        if not isinstance(samples, dict):
+            raise ValueError("PGS OCR preflight returned invalid sample data")
+        return {int(stream_index): str(text) for stream_index, text in samples.items()}
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        log.debug(
+            "%sCould not sample PGS tracks for language detection; retaining them for full OCR: %s", prefix, error
+        )
+        return {}
 
 
 def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
@@ -415,11 +531,27 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
     if not pgs_streams:
         return None
 
+    english_tracks = {stream["index"] for stream in pgs_streams if _is_english_track(stream) is True}
+    if english_tracks:
+        selected_streams = [stream for stream in pgs_streams if _is_english_track(stream) is not False]
+        sample_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is None}
+    else:
+        selected_streams = pgs_streams
+        sample_streams = {stream["index"] for stream in selected_streams}
+    skipped_stream_count = len(pgs_streams) - len(selected_streams)
+    if skipped_stream_count:
+        log.log(
+            PROGRESS_LEVEL,
+            "%sSkipped %s PGS tracks tagged as non-English",
+            prefix,
+            skipped_stream_count,
+        )
+
     temporary_directory = tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-")
     try:
         sup_paths = {
             stream["index"]: os.path.join(temporary_directory.name, "stream-{}.en.sup".format(stream["index"]))
-            for stream in pgs_streams
+            for stream in selected_streams
         }
         extraction_command = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-v", "error", "-i", movie_path]
         for stream_index, sup_path in sup_paths.items():
@@ -468,7 +600,7 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
                         stream_index,
                         stream_error,
                     )
-        return OcrTrackBatch(temporary_directory, sup_paths)
+        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams)
     except BaseException:
         temporary_directory.cleanup()
         raise
@@ -479,8 +611,24 @@ def _iter_ocr_references(
 ) -> Iterator[Tuple[int, str]]:
     prefix = _video_log_prefix(movie_path)
     pgsrip_python = _pgsrip_python(movie_path)
+    sample_texts = _sample_ocr_tracks(movie_path, extracted_tracks, pgsrip_python)
+    skipped_streams = {
+        stream_index
+        for stream_index in extracted_tracks.sample_streams
+        if _sample_is_clearly_non_english(sample_texts.get(stream_index, ""))
+    }
+    if skipped_streams:
+        log.log(
+            PROGRESS_LEVEL,
+            "%sSkipped full OCR for %s PGS tracks after sample language check",
+            prefix,
+            len(skipped_streams),
+        )
+
     successful = 0
     for stream_index, sup_path in extracted_tracks.sup_paths.items():
+        if stream_index in skipped_streams:
+            continue
         try:
             subprocess.run(
                 [
@@ -512,13 +660,24 @@ def _iter_ocr_references(
         if parse_subtitles(text):
             successful += 1
             yield stream_index, text
-    log.log(
-        PROGRESS_LEVEL,
-        "%sOCR succeeded for %s/%s embedded PGS subtitle tracks",
-        prefix,
-        successful,
-        len(extracted_tracks.sup_paths),
-    )
+    candidate_count = len(extracted_tracks.sup_paths) - len(skipped_streams)
+    if skipped_streams:
+        log.log(
+            PROGRESS_LEVEL,
+            "%sOCR succeeded for %s/%s selected PGS tracks; %s skipped by language preflight",
+            prefix,
+            successful,
+            candidate_count,
+            len(skipped_streams),
+        )
+    else:
+        log.log(
+            PROGRESS_LEVEL,
+            "%sOCR succeeded for %s/%s embedded PGS subtitle tracks",
+            prefix,
+            successful,
+            len(extracted_tracks.sup_paths),
+        )
 
 
 def read_ocr_references(

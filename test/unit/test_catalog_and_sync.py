@@ -453,6 +453,8 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
                     )
                 },
             )()
+        if command[1:4] == ["-m", "napi.pgsrip_runner", "probe"]:
+            return type("Result", (), {"stdout": json.dumps({"2": "", "3": ""})})()
         if command[0] == "ffmpeg":
             extraction_commands.append(command)
             return type("Result", (), {"stdout": b""})()
@@ -480,6 +482,136 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
         and record.message == "video | OCR succeeded for 1/2 embedded PGS subtitle tracks"
         for record in caplog.records
     )
+
+
+def test_ocr_language_hints_recognize_english_and_unknown_tracks():
+    import napi.subtitle_sync as sync
+
+    assert sync._is_english_track({"tags": {"language": "eng"}}) is True
+    assert sync._is_english_track({"tags": {"language": "und", "title": "English SDH"}}) is True
+    assert sync._is_english_track({"tags": {"language": "fre"}}) is False
+    assert sync._is_english_track({"tags": {"language": "und"}}) is None
+
+
+def test_extract_ocr_tracks_prefers_english_and_unknown_metadata(monkeypatch):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    extraction_commands = []
+
+    def fake_run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return type(
+                "Result",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "streams": [
+                                {"index": 2, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+                                {"index": 3, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "fre"}},
+                                {"index": 4, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "und"}},
+                                {"index": 5, "codec_name": "subrip", "tags": {"language": "fre"}},
+                            ]
+                        }
+                    )
+                },
+            )()
+        extraction_commands.append(command)
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    extracted = sync.extract_ocr_tracks("video.mkv")
+    assert extracted is not None
+    try:
+        assert set(extracted.sup_paths) == {2, 4}
+        assert extracted.sample_streams == {4}
+        assert [
+            int(extraction_commands[0][index + 1].split(":")[1])
+            for index, value in enumerate(extraction_commands[0])
+            if value == "-map"
+        ] == [2, 4]
+    finally:
+        extracted.cleanup()
+
+
+def test_ocr_sample_skips_clearly_non_english_tracks(monkeypatch, tmp_path):
+    import json
+    import os
+    import tempfile
+
+    import napi.subtitle_sync as sync
+
+    directory = tempfile.TemporaryDirectory()
+    sup_paths = {
+        2: str(tmp_path / "stream-2.en.sup"),
+        3: str(tmp_path / "stream-3.en.sup"),
+    }
+    for sup_path in sup_paths.values():
+        with open(sup_path, "wb") as subtitle_file:
+            subtitle_file.write(b"sup")
+    tracks = sync.OcrTrackBatch(directory, sup_paths, {2, 3})
+    sample_texts = {
+        "2": "bonjour merci oui non avec dans pour cette histoire nous sommes maintenant "
+        "toujours pourquoi comment alors parce que depuis chez vous ils elles leur",
+        "3": "The king and his men will not go there because they have a plan for you "
+        "when the night is over and we can see what happens next.",
+    }
+    full_ocr_streams = []
+
+    def fake_run(command, **kwargs):
+        if command[1:4] == ["-m", "napi.pgsrip_runner", "probe"]:
+            return type("Result", (), {"stdout": json.dumps(sample_texts)})()
+        assert command[1:4] == ["-m", "napi.pgsrip_runner", "rip"]
+        full_ocr_streams.append(command[-1])
+        with open(os.path.splitext(command[-1])[0] + ".srt", "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n")
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr(sync, "_pgsrip_python", lambda _: "python")
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    references = sync.read_ocr_references("video.mkv", extracted_tracks=tracks)
+
+    try:
+        assert references == [("embedded: OCR stream 3", "1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n")]
+        assert full_ocr_streams == [sup_paths[3]]
+        assert sync._sample_is_clearly_non_english(sample_texts["2"])
+        assert not sync._sample_is_clearly_non_english(sample_texts["3"])
+    finally:
+        tracks.cleanup()
+
+
+def test_ocr_sample_failure_retains_track_for_full_ocr(monkeypatch, tmp_path):
+    import os
+    import subprocess
+    import tempfile
+
+    import napi.subtitle_sync as sync
+
+    directory = tempfile.TemporaryDirectory()
+    sup_path = str(tmp_path / "stream-2.en.sup")
+    with open(sup_path, "wb") as subtitle_file:
+        subtitle_file.write(b"sup")
+    tracks = sync.OcrTrackBatch(directory, {2: sup_path}, {2})
+
+    def fake_run(command, **kwargs):
+        if command[1:4] == ["-m", "napi.pgsrip_runner", "probe"]:
+            raise subprocess.CalledProcessError(1, command, stderr=b"probe failed")
+        with open(os.path.splitext(command[-1])[0] + ".srt", "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n")
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr(sync, "_pgsrip_python", lambda _: "python")
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    try:
+        references = sync.read_ocr_references("video.mkv", extracted_tracks=tracks)
+        assert references == [("embedded: OCR stream 2", "1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n")]
+    finally:
+        tracks.cleanup()
 
 
 def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
@@ -534,6 +666,53 @@ def test_pgsrip_runner_enables_directml(monkeypatch):
     assert engine_config.use_dml is True
     assert engine_config.use_cuda is False
     assert engine_config.dml_ep_cfg is None
+
+
+def test_pgsrip_runner_probe_samples_each_track(monkeypatch, tmp_path, capsys):
+    import json
+    from types import SimpleNamespace
+
+    import napi.pgsrip_runner as runner
+
+    class FakeEngine:
+        def __init__(self, workers):
+            assert workers == 1
+
+        def prepare(self, languages):
+            assert languages == ["en"]
+
+        def supports(self, language):
+            return True
+
+        def recognize(self, items, language, _):
+            return [SimpleNamespace(text=item) for item in items]
+
+    class FakeLanguage:
+        @staticmethod
+        def fromietf(language):
+            return language
+
+    formats = SimpleNamespace(
+        read_display_sets=lambda content, path: path,
+        read_items=lambda display_sets, path: ["{}-{}".format(path, index) for index in range(10)],
+    )
+    modules = {
+        "babelfish": SimpleNamespace(Language=FakeLanguage),
+        "pgsrip.engines.rapidocr": SimpleNamespace(RapidOcrEngine=FakeEngine),
+        "pgsrip.formats.pgs": formats,
+    }
+    monkeypatch.setattr(runner, "import_module", lambda name: modules[name])
+    sup_paths = [tmp_path / "first.sup", tmp_path / "second.sup"]
+    for path in sup_paths:
+        path.write_bytes(b"sup")
+
+    runner._sample_tracks(["--workers", "1"] + ["{}={}".format(index, path) for index, path in zip((2, 3), sup_paths)])
+
+    results = json.loads(capsys.readouterr().out)
+    assert len(results["2"].splitlines()) == runner.SAMPLE_ITEM_LIMIT
+    assert len(results["3"].splitlines()) == runner.SAMPLE_ITEM_LIMIT
+    assert results["2"].splitlines()[0].startswith(str(sup_paths[0]))
+    assert results["3"].splitlines()[0].startswith(str(sup_paths[1]))
 
 
 def test_embedded_image_subtitles_fall_back_to_packet_timestamps(monkeypatch):
