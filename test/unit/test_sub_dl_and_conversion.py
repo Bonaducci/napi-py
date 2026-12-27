@@ -173,11 +173,11 @@ def test_move_subs_to_movie_saves_next_to_video_by_default(tmp_path):
 def test_legacy_italic_slash_markers_become_srt_tags():
     from napi.subtitle_format import normalize_legacy_italics
 
-    subtitles = "1\r\n00:00:01,000 --> 00:00:02,000\r\n/Zażółć\r\nNormal text\r\n"
+    subtitles = "1\r\n00:00:01,000 --> 00:00:02,000\r\n/Zażółć/\r\n/gęślą\r\nNormal text\r\n"
 
     normalized = normalize_legacy_italics(subtitles)
 
-    assert normalized == "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>Zażółć</i>\r\nNormal text\r\n"
+    assert normalized == "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>Zażółć</i>\r\n<i>gęślą</i>\r\nNormal text\r\n"
 
 
 def test_microdvd_subtitles_convert_frames_breaks_and_formatting_to_srt():

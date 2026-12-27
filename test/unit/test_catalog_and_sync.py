@@ -8,6 +8,7 @@ from napi.catalog import (
     catalog_search_data,
     find_best_candidate,
     parse_video_name,
+    rank_candidates_by_duration,
     search_candidates,
 )
 from napi.subtitle_sync import parse_subtitles, read_reference_subtitles, synchronize_subtitle_file
@@ -86,6 +87,18 @@ def test_best_candidate_prefers_closest_runtime_over_download_count():
     assert selected is candidates[1]
 
 
+def test_duration_ranking_falls_back_to_closest_candidates_outside_tolerance():
+    candidates = [
+        SubtitleCandidate("a" * 32, 7500, 5000, 0),
+        SubtitleCandidate("b" * 32, 7600, 9000, 1),
+        SubtitleCandidate("c" * 32, 6000, 10000, 2),
+    ]
+
+    ranked = rank_candidates_by_duration(candidates, 7203)
+
+    assert ranked == [candidates[0], candidates[1], candidates[2]]
+
+
 def test_parse_video_name_extracts_series_title_and_episode():
     title, is_episode, season, episode, year = parse_video_name(
         "Boardwalk Empire S01 E01.1080p.BluRay.10Bit.DDP5.1.H265-d3g.mkv"
@@ -111,6 +124,14 @@ def test_parse_video_name_recognizes_anime_numbered_episodes():
     assert title == "Fullmetal Alchemist"
     assert is_episode is True
     assert (season, episode, year) == (1, 1, 2003)
+
+
+def test_parse_video_name_keeps_numeric_title_and_parses_following_release_year():
+    title, is_episode, season, episode, year = parse_video_name("1917 2019 BluRay 2160p UHD AV1.mkv")
+
+    assert title == "1917"
+    assert is_episode is False
+    assert (season, episode, year) == (None, None, 2019)
 
 
 def test_search_candidates_looks_up_episode_catalog_page(monkeypatch):
@@ -152,6 +173,28 @@ def test_catalog_search_helpers_preserve_episode_and_page_data():
     assert search_data["queryKind"] == "1"
     assert search_data["queryYear"] == "2003"
     assert page_url.endswith("6802-stalowy-alchemik-s01e01")
+
+
+def test_catalog_search_prefers_matching_title_and_year_over_first_result():
+    search_html = """
+    <div class="search-result">
+      <a class="movieTitleCat" href="/napisy-100-prey">Prey</a>
+      <p>Prey - 2019r. Produkcja: USA</p>
+    </div>
+    <div class="search-result">
+      <a class="movieTitleCat" href="/napisy-200-ptaki-nocy">
+        Ptaki nocy: Fantastyczna emancypacja pewnej Harley Quinn
+      </a>
+      <p>
+        Ptaki nocy: Fantastyczna emancypacja pewnej Harley Quinn
+        (Birds of Prey and the Fantabulous Emancipation of one Harley Quinn) - 2020r.
+      </p>
+    </div>
+    """
+
+    page_url = catalog_page_from_search_html("Birds of Prey 2020 BluRay.mkv", search_html)
+
+    assert page_url.endswith("200-ptaki-nocy")
 
 
 def test_sync_uses_matching_reference_cue_timestamps(tmp_path):
@@ -428,6 +471,7 @@ def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp
                             "streams": [
                                 {"index": 2, "codec_name": "subrip", "tags": {"language": "eng"}},
                                 {"index": 3, "codec_name": "ass", "tags": {"title": "commentary"}},
+                                {"index": 4, "codec_name": "subrip", "tags": {"language": "fre"}},
                             ]
                         }
                     )
@@ -436,7 +480,7 @@ def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp
 
         assert command[0] == "ffmpeg"
         extraction_commands.append(command)
-        texts = {2: "English cue", 3: "Commentary cue"}
+        texts = {2: "English cue", 3: "Commentary cue", 4: "French cue"}
         for index, argument in enumerate(command):
             if argument == "-map":
                 stream_index = int(command[index + 1].split(":")[1])
@@ -447,14 +491,24 @@ def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
     monkeypatch.setattr(sync.subprocess, "run", fake_run)
 
-    references = sync.read_reference_subtitles(str(tmp_path / "video.mkv"))
+    movie_path = tmp_path / "video.mkv"
+    references = sync.read_reference_subtitles(str(movie_path), save_extracted=True, subdir=True)
 
     assert references == [
         ("embedded: eng", "1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n"),
         ("embedded: commentary", "1\n00:00:01,000 --> 00:00:02,000\nCommentary cue\n"),
+        ("embedded: fre", "1\n00:00:01,000 --> 00:00:02,000\nFrench cue\n"),
     ]
     assert len(extraction_commands) == 1
-    assert extraction_commands[0].count("-map") == 2
+    assert extraction_commands[0].count("-map") == 3
+    saved_subtitle = tmp_path / "subtitles" / "video.eng.srt"
+    assert saved_subtitle.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert saved_subtitle.read_text(encoding="utf-8-sig") == "1\n00:00:01,000 --> 00:00:02,000\nEnglish cue\n"
+    saved_unknown_subtitle = tmp_path / "subtitles" / "video.eng.2.srt"
+    assert saved_unknown_subtitle.read_text(encoding="utf-8-sig") == (
+        "1\n00:00:01,000 --> 00:00:02,000\nCommentary cue\n"
+    )
+    assert not (tmp_path / "subtitles" / "video.eng.3.srt").exists()
 
 
 def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
@@ -1014,8 +1068,9 @@ def test_batch_retries_alternatives_after_alignment_failure(tmp_path, monkeypatc
     references = [("embedded: text stream", "reference text")]
     retries = []
 
-    def fake_download(movie, _args, _browser_catalog):
-        movie_path.with_suffix(".srt").write_text("initial subtitle", encoding="utf-8")
+    def fake_download(movie, download_args, _browser_catalog):
+        with open(download_args.target, "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("initial subtitle")
         return cli.EXIT_CODE_OK
 
     def fake_retry(*args):
@@ -1055,6 +1110,115 @@ def test_batch_retries_alternatives_after_alignment_failure(tmp_path, monkeypatc
     assert retries[0][0] == str(movie_path)
     assert retries[0][2] == references
     assert retries[0][7] == 2003
+    unverified_path = movie_path.with_name("Episode.S01E01.unverified.srt")
+    assert unverified_path.read_text(encoding="utf-8") == "initial subtitle"
+    assert not movie_path.with_suffix(".srt").exists()
+    assert not movie_path.with_name("Episode.S01E01.processing.srt").exists()
+
+
+def test_batch_promotes_synced_and_signed_subtitle_to_normal_name(tmp_path, monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    movie_path = folder / "Episode.S01E01.mkv"
+    movie_path.write_bytes(b"video")
+    signature = "Synchro: <i>Bonaducci</i>"
+
+    def fake_download(_movie, download_args, _browser_catalog):
+        with open(download_args.target, "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\nA line\n")
+        return cli.EXIT_CODE_OK
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(folder),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            year=None,
+            browser_catalog=False,
+            no_sync=False,
+            signature=signature,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_download_batch_movie", fake_download)
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [("embedded", "reference")])
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        cli,
+        "_try_alternative_catalog_subtitles",
+        lambda *_args, **_kwargs: pytest.fail("A successfully aligned subtitle should not be retried"),
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    output_path = movie_path.with_suffix(".srt")
+    content = output_path.read_text(encoding="utf-8-sig")
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert "A line" in content
+    assert signature in content
+    assert not movie_path.with_name("Episode.S01E01.processing.srt").exists()
+    assert not movie_path.with_name("Episode.S01E01.unverified.srt").exists()
+
+
+def test_batch_no_sync_keeps_download_marked_unverified(tmp_path, monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    movie_path = folder / "Episode.S01E01.mkv"
+    movie_path.write_bytes(b"video")
+
+    def fake_download(_movie, download_args, _browser_catalog):
+        with open(download_args.target, "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("raw subtitle")
+        return cli.EXIT_CODE_OK
+
+    monkeypatch.setattr(
+        cli,
+        "_parse_args",
+        lambda: argparse.Namespace(
+            movie_path=str(folder),
+            target=None,
+            hash=None,
+            from_enc=None,
+            catalog_url=None,
+            year=None,
+            browser_catalog=False,
+            no_sync=True,
+            signature=None,
+            subdir=False,
+            suffix=None,
+            src=None,
+            lang="pol",
+            debug=False,
+        ),
+    )
+    monkeypatch.setattr(cli, "_download_batch_movie", fake_download)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: pytest.fail("should not sync"))
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    unverified_path = movie_path.with_name("Episode.S01E01.unverified.srt")
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert unverified_path.read_text(encoding="utf-8") == "raw subtitle"
+    assert not movie_path.with_suffix(".srt").exists()
+    assert not movie_path.with_name("Episode.S01E01.processing.srt").exists()
 
 
 def test_main_reads_sync_references_while_downloading(tmp_path, monkeypatch):
@@ -1292,6 +1456,8 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
         processed.append((movie_path, browser_catalog))
         if movie_path == str(first):
             download_sync_overlap.wait(timeout=5)
+        with open(subtitles_path, "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("downloaded subtitle")
 
     def fake_read_references(movie_path):
         rechecked.append(movie_path)
@@ -1357,6 +1523,8 @@ def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, mo
         assert kwargs["defer_sync"] is True
         download_started.set()
         assert allow_download_to_finish.wait(5)
+        with open(kwargs["subtitles_path"], "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("downloaded subtitle")
         download_finished.set()
 
     def fake_ocr(_movie_path, concurrent_jobs, _extracted_tracks):
@@ -1601,7 +1769,7 @@ def test_cli_batch_synchronizes_with_process_workers(tmp_path, monkeypatch):
         assert "00:00:10,000 --> 00:00:11,500" in movie_path.with_suffix(".srt").read_text(encoding="utf-8")
 
 
-def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeypatch):
+def test_cli_batch_no_sync_saves_extracted_subtitles_without_modifying_existing(tmp_path, monkeypatch):
     import argparse
 
     import napi.main as cli
@@ -1628,11 +1796,17 @@ def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeyp
             suffix=None,
             src=None,
             lang="pol",
+            save_extracted=True,
             debug=False,
         ),
     )
     monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path)])
-    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: pytest.fail("should not inspect tracks"))
+    extracted_calls = []
+    monkeypatch.setattr(
+        cli,
+        "read_reference_subtitles",
+        lambda movie, save_extracted, subdir: extracted_calls.append((movie, save_extracted, subdir)) or [],
+    )
     monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *args, **kwargs: pytest.fail("should not sync"))
 
     with pytest.raises(SystemExit) as exit_info:
@@ -1640,6 +1814,7 @@ def test_cli_batch_no_sync_leaves_existing_subtitles_unchanged(tmp_path, monkeyp
 
     assert exit_info.value.code == 0
     assert subtitle_path.read_text(encoding="utf-8") == "existing subtitle"
+    assert extracted_calls == [(str(movie_path), True, False)]
 
 
 def test_browser_catalog_is_enabled_by_default_and_can_be_disabled(monkeypatch):
@@ -1696,6 +1871,37 @@ def test_directory_accepts_a_shared_catalog_url(tmp_path, monkeypatch):
     assert captured[0][1:] == (catalog_url, browser_instances[0])
 
 
+def test_single_file_reuses_existing_sidecar_instead_of_downloading(tmp_path, monkeypatch):
+    import sys
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Episode.mkv"
+    movie_path.touch()
+    subtitle_path = tmp_path / "Episode.srt"
+    subtitle_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nExisting text\n", encoding="utf-8")
+
+    class UnexpectedBrowserCatalog:
+        def __init__(self):
+            pytest.fail("Catalog browser should not start for an existing subtitle")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["napi-py", "--signature", "Synchro: <i>Bonaducci</i>", str(movie_path)],
+    )
+    monkeypatch.setattr(cli, "NapiprojektBrowserCatalog", UnexpectedBrowserCatalog)
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [])
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    output = subtitle_path.read_text(encoding="utf-8-sig")
+    assert "Existing text" in output
+    assert "Synchro: <i>Bonaducci</i>" in output
+
+
 def test_output_and_signature_options_are_parsed(monkeypatch):
     import sys
 
@@ -1715,6 +1921,7 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
             "existing-subs",
             "--lang",
             "eng",
+            "--save-extracted",
             "--debug",
             "Example.mkv",
         ],
@@ -1726,17 +1933,35 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
     assert args.suffix == "pol"
     assert args.src == "existing-subs"
     assert args.lang == "eng"
+    assert args.save_extracted is True
     assert args.debug is True
 
 
-def test_cli_selects_progress_or_debug_logging_level(monkeypatch):
+def test_extracted_subtitle_cannot_overwrite_download_output(tmp_path):
+    import argparse
+
+    import napi.main as cli
+
+    movie_path = str(tmp_path / "Example.mkv")
+    args = argparse.Namespace(save_extracted=True, subdir=False, target=None, suffix="eng")
+
+    with pytest.raises(ValueError, match="overwrite the extracted"):
+        cli._validate_extracted_subtitle_target(movie_path, args)
+    args.target = str(tmp_path / "Example.eng.2.srt")
+    args.suffix = None
+    with pytest.raises(ValueError, match="overwrite the extracted"):
+        cli._validate_extracted_subtitle_target(movie_path, args)
+
+
+def test_cli_selects_progress_or_debug_logging_level(monkeypatch, tmp_path):
     import argparse
     import logging
 
     import napi.main as cli
 
+    movie_path = tmp_path / "Example.mkv"
     args = argparse.Namespace(
-        movie_path="Example.mkv",
+        movie_path=str(movie_path),
         target=None,
         hash=None,
         catalog_url=None,
@@ -1753,7 +1978,12 @@ def test_cli_selects_progress_or_debug_logging_level(monkeypatch):
     configured_levels = []
     monkeypatch.setattr(cli, "_parse_args", lambda: args)
     monkeypatch.setattr(cli, "setup_logger", configured_levels.append)
-    monkeypatch.setattr(cli, "main", lambda *args, **kwargs: None)
+
+    def fake_main(*args, **kwargs):
+        with open(kwargs["subtitles_path"], "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write("downloaded subtitle")
+
+    monkeypatch.setattr(cli, "main", fake_main)
     monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [])
 
     for debug, expected_level in ((False, cli.PROGRESS_LEVEL), (True, logging.DEBUG)):
@@ -1880,20 +2110,23 @@ def test_default_subtitle_path_is_next_to_movie_with_srt_extension(tmp_path):
     )
 
 
-def test_browser_catalog_handles_closed_terminal_during_isatty(monkeypatch):
+def test_browser_catalog_continues_when_terminal_is_closed_during_isatty(monkeypatch):
     import napi.browser_catalog as browser_catalog
 
     class ClosedStdin:
         def isatty(self):
             raise ValueError("I/O operation on closed file")
 
+    waits = []
     monkeypatch.setattr(browser_catalog.sys, "stdin", ClosedStdin())
+    monkeypatch.setattr(browser_catalog.time, "sleep", waits.append)
 
-    with pytest.raises(CatalogError, match="Could not access terminal input"):
-        browser_catalog.NapiprojektBrowserCatalog._wait_for_user()
+    browser_catalog.NapiprojektBrowserCatalog._wait_for_user()
+
+    assert waits == [browser_catalog.VERIFICATION_TIMEOUT_SECONDS]
 
 
-def test_browser_catalog_handles_closed_terminal_during_prompt(monkeypatch):
+def test_browser_catalog_continues_when_terminal_closes_during_prompt(monkeypatch):
     import napi.browser_catalog as browser_catalog
 
     class InteractiveStdin:
@@ -1905,9 +2138,12 @@ def test_browser_catalog_handles_closed_terminal_during_prompt(monkeypatch):
 
     monkeypatch.setattr(browser_catalog.sys, "stdin", InteractiveStdin())
     monkeypatch.setattr(browser_catalog.NapiprojektBrowserCatalog, "_wait_for_enter", staticmethod(closed_input))
+    waits = []
+    monkeypatch.setattr(browser_catalog.time, "sleep", waits.append)
 
-    with pytest.raises(CatalogError, match="Could not read browser verification confirmation"):
-        browser_catalog.NapiprojektBrowserCatalog._wait_for_user()
+    browser_catalog.NapiprojektBrowserCatalog._wait_for_user()
+
+    assert waits == [browser_catalog.VERIFICATION_TIMEOUT_SECONDS]
 
 
 def test_browser_catalog_auto_continues_after_verification_timeout(monkeypatch):

@@ -1,7 +1,7 @@
 import re
 from typing import List, Optional, Tuple
 
-LEGACY_ITALIC_LINE = re.compile(r"(?m)^([ \t]*)/([^\r\n]+)(\r?)$")
+LEGACY_ITALIC_LINE = re.compile(r"(?m)^([ \t]*)/([^\r\n]+?)/?(\r?)$")
 MICRODVD_LINE = re.compile(r"^\{(\d+)\}\{(\d+)\}(.*)$")
 MPL2_LINE = re.compile(r"^\[(\d+)\]\[(\d+)\](.*)$")
 MICRODVD_FPS_HEADER = re.compile(r"^\{1\}\{1\}(\d+(?:\.\d+)?)$")

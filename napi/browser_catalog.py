@@ -138,9 +138,15 @@ class NapiprojektBrowserCatalog:
         try:
             interactive = sys.stdin.isatty()
         except (OSError, ValueError) as error:
-            raise CatalogError("Could not access terminal input for browser verification: {}".format(error)) from error
+            interactive = False
+            log.warning("Could not access terminal input for browser verification: %s", error)
         if not interactive:
-            raise CatalogError("Napiprojekt requires browser verification; rerun from an interactive terminal")
+            log.warning(
+                "Complete Napiprojekt verification in the browser; retrying automatically in %s seconds",
+                VERIFICATION_TIMEOUT_SECONDS,
+            )
+            time.sleep(VERIFICATION_TIMEOUT_SECONDS)
+            return
         print(
             "Complete Napiprojekt verification in your browser, then return here and press Enter "
             "(continues automatically in {} seconds).".format(VERIFICATION_TIMEOUT_SECONDS),
@@ -151,9 +157,12 @@ class NapiprojektBrowserCatalog:
                 log.debug("Continuing after browser verification prompt timeout")
             print()
         except (EOFError, OSError, ValueError) as error:
-            raise CatalogError(
-                "Could not read browser verification confirmation from the terminal: {}".format(error)
-            ) from error
+            log.warning(
+                "Could not read terminal input for browser verification: %s; retrying automatically in %s seconds",
+                error,
+                VERIFICATION_TIMEOUT_SECONDS,
+            )
+            time.sleep(VERIFICATION_TIMEOUT_SECONDS)
 
     @staticmethod
     def _wait_for_enter(timeout: int) -> bool:

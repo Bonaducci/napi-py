@@ -272,7 +272,45 @@ async function searchInPage(job) {
       body: new URLSearchParams(job.form).toString()
     });
     const searchDocument = new DOMParser().parseFromString(search.text, "text/html");
-    const titleLink = searchDocument.querySelector("a.movieTitleCat[href]");
+    const normalizeCatalogText = (value) =>
+      value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const queryTitle = normalizeCatalogText(job.form.queryString || "");
+    const queryTokens = new Set(queryTitle.split(/\s+/).filter(Boolean));
+    const requestedYear = Number(job.form.queryYear) || null;
+    const titleLinks = Array.from(searchDocument.querySelectorAll("a.movieTitleCat[href]"));
+    let titleLink = null;
+    let bestTitleScore = null;
+    titleLinks.forEach((link, index) => {
+      const contextParts = [link.textContent || "", link.href];
+      let parent = link.parentElement;
+      for (let depth = 0; parent && depth < 2; depth += 1, parent = parent.parentElement) {
+        contextParts.push(parent.innerText || parent.textContent || "");
+      }
+      const rawContext = contextParts.join(" ");
+      const normalizedContext = normalizeCatalogText(rawContext);
+      const contextTokens = new Set(normalizedContext.split(/\s+/).filter(Boolean));
+      const years = (rawContext.match(/\b(?:19|20)\d{2}\b/g) || []).map(Number);
+      const score = [
+        requestedYear && years.includes(requestedYear) ? 1 : 0,
+        requestedYear && years.length && !years.includes(requestedYear) ? 0 : 1,
+        queryTitle && normalizedContext.includes(queryTitle) ? 1 : 0,
+        Array.from(queryTokens).filter((token) => contextTokens.has(token)).length,
+        -index
+      ];
+      let isBetter = !bestTitleScore;
+      if (bestTitleScore) {
+        for (let scoreIndex = 0; scoreIndex < score.length; scoreIndex += 1) {
+          if (score[scoreIndex] !== bestTitleScore[scoreIndex]) {
+            isBetter = score[scoreIndex] > bestTitleScore[scoreIndex];
+            break;
+          }
+        }
+      }
+      if (isBetter) {
+        titleLink = link;
+        bestTitleScore = score;
+      }
+    });
     if ((search.status === 403 || looksLikeChallenge(search.text)) && !titleLink) {
       setTimeout(() => location.assign("https://www.napiprojekt.pl/"), 100);
       return {

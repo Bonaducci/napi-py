@@ -18,6 +18,7 @@ from napi.catalog import parse_video_name
 from napi.encoding import decode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
+from napi.store_subs import get_target_path_for_subtitle
 
 log = logging.getLogger(__name__)
 _translation_lock = Lock()
@@ -890,7 +891,25 @@ def _extract_text_subtitles(
     return subtitles, errors
 
 
-def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
+def _save_extracted_english_subtitle(movie_path: str, text: str, subdir: bool, track_number: int) -> None:
+    suffix = "eng" if track_number == 1 else "eng.{}".format(track_number)
+    target_path = get_target_path_for_subtitle(movie_path, subdir=subdir, suffix=suffix)
+    prefix = _video_log_prefix(movie_path)
+    try:
+        directory = os.path.dirname(target_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(target_path, "x", encoding="utf-8-sig", newline="\n") as subtitle_file:
+            subtitle_file.write(text)
+    except FileExistsError:
+        log.warning("%sNot overwriting existing extracted English subtitle %s", prefix, target_path)
+    except OSError as error:
+        log.warning("%sCould not save extracted English subtitle %s: %s", prefix, target_path, error)
+    else:
+        log.log(PROGRESS_LEVEL, "%sSaved extracted English subtitle to %s", prefix, target_path)
+
+
+def _read_embedded(movie_path: str, save_extracted: bool = False, subdir: bool = False) -> List[Tuple[str, str]]:
     prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
     if ffprobe is None:
@@ -933,6 +952,7 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
         return []
     subtitles = []
     frame_timestamps: Dict[int, List[float]] = {}
+    english_candidate_number = 0
     text_streams = [stream for stream in streams if stream.get("codec_name") not in BITMAP_SUBTITLE_CODECS]
     text_subtitles, text_errors = _extract_text_subtitles(ffmpeg, movie_path, text_streams, prefix)
     for stream in streams:
@@ -982,12 +1002,22 @@ def _read_embedded(movie_path: str) -> List[Tuple[str, str]]:
             continue
         if text.strip():
             subtitles.append((str(description), text))
+            if save_extracted and _is_english_track(stream) is not False:
+                english_candidate_number += 1
+                _save_extracted_english_subtitle(movie_path, text, subdir, english_candidate_number)
+    if save_extracted and english_candidate_number == 0:
+        log.warning("%sNo embedded English or language-unknown text subtitle tracks were found", prefix)
     return subtitles
 
 
-def read_reference_subtitles(movie_path: str) -> List[Tuple[str, str]]:
+def read_reference_subtitles(
+    movie_path: str, save_extracted: bool = False, subdir: bool = False
+) -> List[Tuple[str, str]]:
     with _media_extraction_lock:
-        embedded = [("embedded: {}".format(name), text) for name, text in _read_embedded(movie_path)]
+        embedded = [
+            ("embedded: {}".format(name), text)
+            for name, text in _read_embedded(movie_path, save_extracted=save_extracted, subdir=subdir)
+        ]
     return embedded + _read_sidecar(movie_path)
 
 
