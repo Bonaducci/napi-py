@@ -180,6 +180,19 @@ def test_legacy_italic_slash_markers_become_srt_tags():
     assert normalized == "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>Zażółć</i>\r\n<i>gęślą</i>\r\nNormal text\r\n"
 
 
+def test_ocr_markup_removes_font_tags_and_font_wrapped_bold():
+    from napi.subtitle_format import normalize_ocr_subtitle_markup
+
+    subtitles = (
+        '<font face="Open Sans Semibold" size="35"><b>Now then, in recognition of\n'
+        "your outstanding abilities,</b></font> <font>plain</font> <b>keep bold</b>"
+    )
+
+    assert normalize_ocr_subtitle_markup(subtitles) == (
+        "Now then, in recognition of\nyour outstanding abilities, plain <b>keep bold</b>"
+    )
+
+
 def test_microdvd_subtitles_convert_frames_breaks_and_formatting_to_srt():
     from napi.subtitle_format import convert_microdvd_to_srt, is_microdvd_subtitle
 

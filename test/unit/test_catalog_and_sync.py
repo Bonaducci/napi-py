@@ -405,6 +405,75 @@ def test_read_sidecar_decodes_windows_1250(tmp_path):
     assert references == [(str(sidecar), content)]
 
 
+def test_read_reference_subtitles_excludes_the_current_sidecar(tmp_path, monkeypatch):
+    import napi.subtitle_sync as sync
+    from napi.main import _exclude_current_subtitle_reference
+
+    video_path = tmp_path / "video.mkv"
+    sidecar_path = tmp_path / "video.srt"
+    sidecar_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nCandidate text\n", encoding="utf-8")
+    monkeypatch.setattr(sync, "_read_embedded", lambda *_args, **_kwargs: [])
+
+    references = sync.read_reference_subtitles(str(video_path))
+    filtered_references = _exclude_current_subtitle_reference(references, str(sidecar_path))
+
+    assert len(references) == 1
+    assert references[0][0] == str(sidecar_path)
+    assert filtered_references == []
+
+
+def test_extracted_tracks_omit_language_suffix_when_none_is_requested(tmp_path):
+    import napi.subtitle_sync as sync
+
+    movie_path = str(tmp_path / "Episode.mkv")
+    subtitle_text = "1\n00:00:01,000 --> 00:00:02,000\nText\n"
+
+    sync._save_extracted_subtitle(movie_path, subtitle_text, False, 1, suffix_prefix=None)
+    sync._save_extracted_subtitle(movie_path, subtitle_text, False, 2, suffix_prefix=None)
+
+    assert (tmp_path / "Episode.srt").read_text(encoding="utf-8-sig") == subtitle_text
+    assert (tmp_path / "Episode.2.srt").read_text(encoding="utf-8-sig") == subtitle_text
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected_name"),
+    [(None, "Episode.ocr.srt"), ("pol", "Episode.pol.ocr.srt")],
+)
+def test_extract_embedded_subtitles_saves_ocr_output_and_cleans_tracks(tmp_path, monkeypatch, suffix, expected_name):
+    import napi.subtitle_sync as sync
+
+    video_path = tmp_path / "Episode.mkv"
+    video_path.touch()
+    ocr_text = '1\n00:00:01,000 --> 00:00:02,000\n<font face="Open Sans Semibold" size="35">' "<b>OCR text</b></font>\n"
+    calls = []
+
+    class FakeTracks:
+        def cleanup(self):
+            calls.append("cleanup")
+
+    tracks = FakeTracks()
+
+    def fake_read_references(movie_path, save_extracted=False, subdir=False, extracted_suffix="eng"):
+        calls.append((movie_path, save_extracted, subdir, extracted_suffix))
+        return [("eng (image subtitle start times)", "timestamps")]
+
+    monkeypatch.setattr(sync, "read_reference_subtitles", fake_read_references)
+    monkeypatch.setattr(sync, "extract_ocr_tracks", lambda _: tracks)
+    monkeypatch.setattr(
+        sync,
+        "read_ocr_references",
+        lambda *_args, **_kwargs: [("embedded: OCR stream 2", ocr_text)],
+    )
+
+    saved_subtitle = tmp_path / "subtitles" / expected_name
+    saved_subtitle.parent.mkdir()
+    saved_subtitle.write_text(ocr_text, encoding="utf-8")
+    sync.extract_embedded_subtitles(str(video_path), subdir=True, suffix=suffix)
+
+    assert saved_subtitle.read_text(encoding="utf-8-sig") == "1\n00:00:01,000 --> 00:00:02,000\nOCR text\n"
+    assert calls == [(str(video_path), True, True, suffix), "cleanup"]
+
+
 def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeypatch, caplog):
     import json
     import logging
@@ -1922,6 +1991,7 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
             "--lang",
             "eng",
             "--save-extracted",
+            "--extract",
             "--debug",
             "Example.mkv",
         ],
@@ -1934,6 +2004,7 @@ def test_output_and_signature_options_are_parsed(monkeypatch):
     assert args.src == "existing-subs"
     assert args.lang == "eng"
     assert args.save_extracted is True
+    assert args.extract is True
     assert args.debug is True
 
 
@@ -1951,6 +2022,57 @@ def test_extracted_subtitle_cannot_overwrite_download_output(tmp_path):
     args.suffix = None
     with pytest.raises(ValueError, match="overwrite the extracted"):
         cli._validate_extracted_subtitle_target(movie_path, args)
+
+
+def test_keep_extracted_option_was_renamed_to_extract(monkeypatch):
+    import sys
+
+    import napi.main as cli
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--keep-extracted", "Example.mkv"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli._parse_args()
+
+    assert exit_info.value.code == 2
+
+
+def test_cli_extract_skips_download_pipeline(tmp_path, monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Example.mkv"
+    movie_path.touch()
+    args = argparse.Namespace(
+        movie_path=str(movie_path),
+        extract=True,
+        target=None,
+        hash=None,
+        catalog_url=None,
+        src=None,
+        suffix=None,
+        debug=False,
+        subdir=False,
+    )
+    extracted = []
+    monkeypatch.setattr(cli, "_parse_args", lambda: args)
+    monkeypatch.setattr(
+        cli,
+        "extract_embedded_subtitles",
+        lambda movie, subdir, suffix: extracted.append((movie, subdir, suffix)),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_process_batch_pipeline",
+        lambda *_args, **_kwargs: pytest.fail("--extract must not run the download pipeline"),
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cli_main()
+
+    assert exit_info.value.code == cli.EXIT_CODE_OK
+    assert extracted == [(str(movie_path), False, None)]
 
 
 def test_cli_selects_progress_or_debug_logging_level(monkeypatch, tmp_path):

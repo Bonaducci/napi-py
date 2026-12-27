@@ -19,6 +19,7 @@ from napi.encoding import decode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 from napi.store_subs import get_target_path_for_subtitle
+from napi.subtitle_format import normalize_ocr_subtitle_markup
 
 log = logging.getLogger(__name__)
 _translation_lock = Lock()
@@ -653,7 +654,7 @@ def _iter_ocr_references(
             )
             srt_path = os.path.splitext(sup_path)[0] + ".srt"
             with open(srt_path, "r", encoding="utf-8-sig") as subtitle_file:
-                text = subtitle_file.read()
+                text = normalize_ocr_subtitle_markup(subtitle_file.read())
         except (OSError, subprocess.SubprocessError) as error:
             log.debug("%sCould not OCR embedded subtitle stream %s: %s", prefix, stream_index, error)
             continue
@@ -891,8 +892,17 @@ def _extract_text_subtitles(
     return subtitles, errors
 
 
-def _save_extracted_english_subtitle(movie_path: str, text: str, subdir: bool, track_number: int) -> None:
-    suffix = "eng" if track_number == 1 else "eng.{}".format(track_number)
+def _save_extracted_subtitle(
+    movie_path: str,
+    text: str,
+    subdir: bool,
+    track_number: int,
+    suffix_prefix: Optional[str] = "eng",
+) -> None:
+    if suffix_prefix is None:
+        suffix = None if track_number == 1 else str(track_number)
+    else:
+        suffix = suffix_prefix if track_number == 1 else "{}.{}".format(suffix_prefix, track_number)
     target_path = get_target_path_for_subtitle(movie_path, subdir=subdir, suffix=suffix)
     prefix = _video_log_prefix(movie_path)
     try:
@@ -900,16 +910,32 @@ def _save_extracted_english_subtitle(movie_path: str, text: str, subdir: bool, t
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(target_path, "x", encoding="utf-8-sig", newline="\n") as subtitle_file:
-            subtitle_file.write(text)
+            subtitle_file.write(normalize_ocr_subtitle_markup(text))
     except FileExistsError:
-        log.warning("%sNot overwriting existing extracted English subtitle %s", prefix, target_path)
+        try:
+            with open(target_path, "r", encoding="utf-8-sig") as subtitle_file:
+                existing_text = subtitle_file.read()
+            normalized_text = normalize_ocr_subtitle_markup(existing_text)
+            if normalized_text != existing_text:
+                with open(target_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
+                    subtitle_file.write(normalized_text)
+                log.log(PROGRESS_LEVEL, "%sRemoved OCR font markup from %s", prefix, target_path)
+            else:
+                log.warning("%sNot overwriting existing extracted English subtitle %s", prefix, target_path)
+        except OSError as error:
+            log.warning("%sCould not clean existing extracted subtitle %s: %s", prefix, target_path, error)
     except OSError as error:
         log.warning("%sCould not save extracted English subtitle %s: %s", prefix, target_path, error)
     else:
         log.log(PROGRESS_LEVEL, "%sSaved extracted English subtitle to %s", prefix, target_path)
 
 
-def _read_embedded(movie_path: str, save_extracted: bool = False, subdir: bool = False) -> List[Tuple[str, str]]:
+def _read_embedded(
+    movie_path: str,
+    save_extracted: bool = False,
+    subdir: bool = False,
+    extracted_suffix: Optional[str] = "eng",
+) -> List[Tuple[str, str]]:
     prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
     if ffprobe is None:
@@ -1004,21 +1030,62 @@ def _read_embedded(movie_path: str, save_extracted: bool = False, subdir: bool =
             subtitles.append((str(description), text))
             if save_extracted and _is_english_track(stream) is not False:
                 english_candidate_number += 1
-                _save_extracted_english_subtitle(movie_path, text, subdir, english_candidate_number)
+                _save_extracted_subtitle(
+                    movie_path,
+                    text,
+                    subdir,
+                    english_candidate_number,
+                    suffix_prefix=extracted_suffix,
+                )
     if save_extracted and english_candidate_number == 0:
         log.warning("%sNo embedded English or language-unknown text subtitle tracks were found", prefix)
     return subtitles
 
 
 def read_reference_subtitles(
-    movie_path: str, save_extracted: bool = False, subdir: bool = False
+    movie_path: str,
+    save_extracted: bool = False,
+    subdir: bool = False,
+    extracted_suffix: Optional[str] = "eng",
 ) -> List[Tuple[str, str]]:
     with _media_extraction_lock:
         embedded = [
             ("embedded: {}".format(name), text)
-            for name, text in _read_embedded(movie_path, save_extracted=save_extracted, subdir=subdir)
+            for name, text in _read_embedded(
+                movie_path,
+                save_extracted=save_extracted,
+                subdir=subdir,
+                extracted_suffix=extracted_suffix,
+            )
         ]
     return embedded + _read_sidecar(movie_path)
+
+
+def extract_embedded_subtitles(movie_path: str, subdir: bool = False, suffix: Optional[str] = None) -> None:
+    references = read_reference_subtitles(
+        movie_path,
+        save_extracted=True,
+        subdir=subdir,
+        extracted_suffix=suffix,
+    )
+    if not any("image subtitle start times" in name for name, _ in references):
+        return
+
+    extracted_tracks = extract_ocr_tracks(movie_path)
+    if extracted_tracks is None:
+        return
+    try:
+        ocr_references = read_ocr_references(movie_path, extracted_tracks=extracted_tracks)
+        for track_number, (_, text) in enumerate(ocr_references, 1):
+            _save_extracted_subtitle(
+                movie_path,
+                text,
+                subdir,
+                track_number,
+                suffix_prefix="ocr" if suffix is None else "{}.ocr".format(suffix),
+            )
+    finally:
+        extracted_tracks.cleanup()
 
 
 def append_signature(subtitle_path: str, signature: str) -> bool:

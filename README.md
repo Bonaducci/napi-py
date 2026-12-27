@@ -17,6 +17,7 @@ CLI tool for downloading and synchronizing subtitles from napiprojekt.pl, fork o
 - Use `--src PATH` to convert and synchronize an existing subtitle file instead of downloading; a directory is searched for matching subtitle names. With `--src` and a video directory, matching subtitle files are selected for each video.
 - Use `--lang eng` to request English subtitles and align them as English; `pol` is the default.
 - Use `--save-extracted` to save embedded English and language-unknown text subtitle candidates as `<video>.eng.srt`, `<video>.eng.2.srt`, etc.; with `--subdir`, they are saved in the `subtitles` directory.
+- Use `--extract` to extract embedded text tracks and OCR image-based tracks when present, without downloading subtitles. The first text track uses `<video>.srt` by default, with numbered files for additional tracks; OCR results use `<video>.ocr.srt`. Add `--suffix NAME` to include a suffix in extracted filenames.
 - Each file starts with a prominent INFO header followed by lower-priority PROGRESS updates. Use `--debug` for additional implementation-level details.
 - Use `--no-sync` to save the downloaded timestamps unchanged, for example `napi-py --hash HASH --no-sync MyMovie.mkv`.
 - New downloads are staged as `<video>.processing.srt`; only subtitles aligned to an original track are promoted to the normal output name. Downloads without a successful alignment, including `--no-sync` output, are saved as `<video>.unverified.srt`.

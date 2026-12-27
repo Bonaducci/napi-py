@@ -20,6 +20,9 @@ ASS_RESET = re.compile(r"\{\\r[^}]*\}", re.IGNORECASE)
 DOWNLOAD_WORD = re.compile(r"\bdownload\w*\b", re.IGNORECASE)
 SUBTITLE_WORD = re.compile(r"\bsubtitle\w*\b", re.IGNORECASE)
 NAPIPROJEKT_URL = re.compile(r"www\.napiprojekt\.pl", re.IGNORECASE)
+OCR_FONT_BOLD_OPEN = re.compile(r"(<font\b[^>]*>)<b>", re.IGNORECASE)
+OCR_FONT_BOLD_CLOSE = re.compile(r"</b>(</font>)", re.IGNORECASE)
+OCR_FONT_TAG = re.compile(r"</?font\b[^>]*>", re.IGNORECASE)
 
 
 def normalize_legacy_italics(subtitles: str) -> str:
@@ -28,6 +31,12 @@ def normalize_legacy_italics(subtitles: str) -> str:
         return "{}<i>{}</i>{}".format(indentation, text, line_ending)
 
     return LEGACY_ITALIC_LINE.sub(italicize, subtitles)
+
+
+def normalize_ocr_subtitle_markup(subtitles: str) -> str:
+    subtitles = OCR_FONT_BOLD_OPEN.sub(r"\1", subtitles)
+    subtitles = OCR_FONT_BOLD_CLOSE.sub(r"\1", subtitles)
+    return OCR_FONT_TAG.sub("", subtitles)
 
 
 def is_microdvd_subtitle(subtitles: str) -> bool:

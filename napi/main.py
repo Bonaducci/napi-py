@@ -37,6 +37,7 @@ from napi.subtitle_format import (
 from napi.subtitle_sync import (
     OcrTrackBatch,
     append_signature,
+    extract_embedded_subtitles,
     extract_ocr_tracks,
     read_ocr_references,
     read_reference_subtitles,
@@ -161,6 +162,11 @@ def _parse_args() -> argparse.Namespace:
         "--save-extracted",
         action="store_true",
         help="Save embedded English or language-unknown text subtitle candidates as .eng.srt files",
+    )
+    parser.add_argument(
+        "--extract",
+        action="store_true",
+        help="Extract embedded English or unknown subtitles (including OCR) without downloading subtitles",
     )
     parser.add_argument("--debug", action="store_true", help="Show detailed DEBUG logging")
     parser.add_argument(
@@ -555,6 +561,7 @@ def main(
                 _normalize_downloaded_subtitle(tmp_file, movie_path)
                 if sync_subtitles:
                     references = reference_future.result() if reference_future is not None else []
+                    references = _exclude_current_subtitle_reference(references, subtitles_path)
                     if references:
                         synchronize_subtitle_file(
                             tmp_file,
@@ -591,6 +598,11 @@ def main(
     else:
         log.error("No such file: {}".format(movie_path))
         exit(EXIT_CODE_NO_SUCH_MOVIE)
+
+
+def _exclude_current_subtitle_reference(references: List[Tuple[str, str]], subtitle_path: str) -> List[Tuple[str, str]]:
+    excluded_path = os.path.normcase(os.path.abspath(subtitle_path))
+    return [(name, text) for name, text in references if os.path.normcase(os.path.abspath(name)) != excluded_path]
 
 
 def _process_existing_subtitle(
@@ -637,6 +649,7 @@ def _process_existing_subtitle(
             log.log(PROGRESS_LEVEL, progress_message, movie_path)
             if references is None:
                 references = read_reference_subtitles(movie_path)
+            references = _exclude_current_subtitle_reference(references, subtitle_path)
             if references:
                 alignment = synchronize_subtitle_file(
                     subtitle_path,
@@ -836,7 +849,9 @@ def _process_batch_pipeline(
                                         job.download_code = future.result()
                                         exit_code = max(exit_code, job.download_code)
                                     elif stage == "references":
-                                        job.references = future.result()
+                                        job.references = _exclude_current_subtitle_reference(
+                                            future.result(), job.final_subtitle_path
+                                        )
                                         job.ocr_required = not args.no_sync and any(
                                             "image subtitle start times" in name for name, _ in job.references
                                         )
@@ -978,6 +993,23 @@ def cli_main():
     try:
         args = _parse_args()
         setup_logger(logging.DEBUG if args.debug else PROGRESS_LEVEL)
+        if getattr(args, "extract", False):
+            if args.target or args.hash or args.catalog_url or args.src is not None:
+                raise ValueError("--target, --hash, --catalog-url, and --src cannot be used with --extract")
+            if path.isdir(args.movie_path):
+                movie_paths = _collect_video_files(path.abspath(args.movie_path))
+                if not movie_paths:
+                    log.error("No supported video files found in {}".format(args.movie_path))
+                    exit(EXIT_CODE_NO_SUCH_MOVIE)
+            else:
+                movie_path = path.abspath(args.movie_path)
+                if not path.isfile(movie_path):
+                    log.error("No such file: {}".format(movie_path))
+                    exit(EXIT_CODE_NO_SUCH_MOVIE)
+                movie_paths = [movie_path]
+            for movie_path in movie_paths:
+                extract_embedded_subtitles(movie_path, subdir=args.subdir, suffix=args.suffix)
+            exit(EXIT_CODE_OK)
         if path.isdir(args.movie_path):
             if args.target or args.hash:
                 raise ValueError("--target and --hash are only supported for a single video file")
