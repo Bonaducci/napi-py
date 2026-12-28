@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import logging
 import os
@@ -10,14 +12,16 @@ from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExe
 from contextlib import nullcontext
 from dataclasses import dataclass
 from os import path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.error import URLError
 
 from napi import NapiPy
 from napi.browser_catalog import NapiprojektBrowserCatalog
 from napi.catalog import (
     CatalogError,
+    CatalogVerificationError,
     SubtitleCandidate,
+    get_video_year,
     get_video_duration,
     get_video_frame_rate,
     is_duration_similar,
@@ -27,6 +31,7 @@ from napi.catalog import (
 )
 from napi.encoding import decode_subs, encode_subs
 from napi.logging_utils import PROGRESS_LEVEL
+from napi.media_tools import find_executable
 from napi.store_subs import get_target_path_for_subtitle
 from napi.subtitle_format import (
     convert_subtitle_to_srt,
@@ -41,8 +46,10 @@ from napi.subtitle_sync import (
     extract_ocr_tracks,
     read_ocr_references,
     read_reference_subtitles,
+    parse_subtitles,
     synchronize_subtitle_file,
 )
+from napi.whisperx_support import transcribe_english_reference
 
 EXIT_CODE_OK = 0
 EXIT_CODE_WRONG_ARGS = 1
@@ -215,6 +222,11 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Save the downloaded subtitle without adjusting its timestamps",
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Retry .processing.srt and .unverified.srt files, download missing subtitles, and skip normal .srt files",
+    )
     return parser.parse_args()
 
 
@@ -254,11 +266,12 @@ def _subtitle_path_with_status(subtitle_path: str, status: str) -> str:
 
 
 def _video_details(movie_path: str) -> str:
-    title, _, season, episode, year = parse_video_name(movie_path)
+    title, _, season, episode, _ = parse_video_name(movie_path)
+    year = get_video_year(movie_path)
     details = "Title: {}".format(title)
     if season is not None and episode is not None:
         details += " | Episode: S{:02d}E{:02d}".format(season, episode)
-    elif year is not None:
+    if year is not None:
         details += " | Year: {}".format(year)
     return details
 
@@ -364,6 +377,9 @@ def _search_catalog_candidates(
         if browser_catalog is not None:
             return browser_catalog.search_candidates(movie_path, year=year, catalog_url=catalog_url)
         return search_candidates(movie_path, catalog_url=catalog_url, year=year)
+    except CatalogVerificationError as error:
+        log.warning("Napiprojekt browser verification was not completed: %s", error)
+        return []
     except CatalogError as error:
         log.warning("Napiprojekt catalog search failed: %s", error)
         if browser_catalog is None:
@@ -518,7 +534,7 @@ def main(
 
             if sync_subtitles:
                 reference_executor = ThreadPoolExecutor(max_workers=1)
-                reference_future = reference_executor.submit(read_reference_subtitles, movie_path)
+                reference_future = reference_executor.submit(_read_sync_references, movie_path)
 
             if src is None:
                 src_enc, tgt_src, tmp_file = napi_client.download_subs(movie_hash, use_enc=from_enc, lang=lang)
@@ -603,6 +619,84 @@ def main(
 def _exclude_current_subtitle_reference(references: List[Tuple[str, str]], subtitle_path: str) -> List[Tuple[str, str]]:
     excluded_path = os.path.normcase(os.path.abspath(subtitle_path))
     return [(name, text) for name, text in references if os.path.normcase(os.path.abspath(name)) != excluded_path]
+
+
+def _is_english_reference(name: str) -> bool:
+    words = set(name.casefold().replace("_", " ").replace("-", " ").split())
+    return "english" in words or "eng" in words or "en" in words
+
+
+def _read_sync_references(movie_path: str, save_extracted: bool = False, subdir: bool = False) -> List[Tuple[str, str]]:
+    if save_extracted:
+        references = read_reference_subtitles(movie_path, True, subdir)
+    else:
+        references = read_reference_subtitles(movie_path)
+    english_references = [
+        name for name, _ in references if name.startswith("embedded:") and _is_english_reference(name)
+    ]
+    if english_references:
+        logging.getLogger().info("Using embedded English subtitle reference: %s", ", ".join(english_references))
+        return references
+
+    transcript = transcribe_english_reference(movie_path)
+    if transcript and parse_subtitles(transcript):
+        log = logging.getLogger()
+        log.info("Using WhisperX-generated English transcript as a subtitle reference")
+        return references + [("whisperx: English transcript", transcript)]
+    return references
+
+
+def _try_alass_alignment(movie_path: str, subtitle_path: str, references: List[Tuple[str, str]]) -> bool:
+    transcript = next(
+        (
+            text
+            for name, text in references
+            if (name.startswith("whisperx:") or (_is_english_reference(name) and name.startswith("embedded:")))
+            and parse_subtitles(text)
+        ),
+        None,
+    )
+    if transcript is None:
+        return False
+    executable = next(
+        (tool for name in ("alass-cli", "alass", "alass.bat") if (tool := find_executable(name)) is not None),
+        None,
+    )
+    if executable is None:
+        logging.getLogger().warning("alass is unavailable; leaving the subtitle unverified")
+        return False
+
+    command = [executable]
+    if os.name == "nt" and executable.casefold().endswith((".bat", ".cmd")):
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", executable]
+    with tempfile.TemporaryDirectory(prefix="napi-alass-") as temporary_directory:
+        reference_path = path.join(temporary_directory, "reference.srt")
+        output_path = path.join(temporary_directory, "aligned.srt")
+        try:
+            with open(reference_path, "w", encoding="utf-8-sig", newline="\n") as reference_file:
+                reference_file.write(transcript)
+            subprocess.run(
+                command + [reference_path, subtitle_path, output_path],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with open(output_path, "r", encoding="utf-8-sig") as aligned_file:
+                aligned_subtitle = aligned_file.read()
+            if not parse_subtitles(aligned_subtitle):
+                raise ValueError("alass did not produce a recognizable SRT")
+            os.replace(output_path, subtitle_path)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = (
+                error.stderr.strip()
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr
+                else str(error)
+            )
+            logging.getLogger().warning("alass could not align subtitle timings: %s", detail)
+            return False
+
+    logging.getLogger().warning("alass adjusted timings, but subtitle content could not be verified")
+    return True
 
 
 def _process_existing_subtitle(
@@ -703,6 +797,22 @@ class _BatchPipelineJob:
     sync_scheduled: bool = False
     alignment_succeeded: bool = False
     finalized: bool = False
+    retry_intermediate: bool = False
+    alass_applied: bool = False
+
+
+def _wait_for_batch_completion(
+    active: Dict[Future, Tuple[_BatchPipelineJob, str]], executors: Tuple[Executor, ...]
+) -> Tuple[Set[Future], Set[Future]]:
+    try:
+        return wait(active, return_when=FIRST_COMPLETED)
+    except KeyboardInterrupt:
+        logging.getLogger().warning("Ctrl+C received; cancelling queued subtitle jobs")
+        for future in active:
+            future.cancel()
+        for executor in executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
 
 
 def _finalize_downloaded_subtitle(job: _BatchPipelineJob) -> bool:
@@ -711,12 +821,18 @@ def _finalize_downloaded_subtitle(job: _BatchPipelineJob) -> bool:
         job.final_subtitle_path if verified else _subtitle_path_with_status(job.final_subtitle_path, "unverified")
     )
     try:
-        os.replace(job.subtitle_path, destination)
+        if os.path.normcase(os.path.abspath(job.subtitle_path)) != os.path.normcase(os.path.abspath(destination)):
+            os.replace(job.subtitle_path, destination)
     except OSError as error:
         logging.getLogger().error("Could not finalize subtitle %s: %s", job.subtitle_path, error)
         return False
     if verified:
         logging.getLogger().log(PROGRESS_LEVEL, "Saved synchronized subtitle in %s", destination)
+    elif job.alass_applied:
+        logging.getLogger().warning(
+            "alass adjusted timings but could not verify subtitle content; saved in %s",
+            destination,
+        )
     else:
         logging.getLogger().warning("Subtitle was not verified as synchronized; saved in %s", destination)
     return True
@@ -756,6 +872,7 @@ def _process_batch_pipeline(
     video_jobs: List[Tuple[str, Optional[str]]],
     args: argparse.Namespace,
     browser_catalog: Optional[NapiprojektBrowserCatalog],
+    summary: Optional[List[Tuple[str, str]]] = None,
 ) -> int:
     log = logging.getLogger()
     download_count = sum(existing_subtitle_path is None for _, existing_subtitle_path in video_jobs)
@@ -789,16 +906,18 @@ def _process_batch_pipeline(
                                     suffix=args.suffix,
                                 )
                             )
-                            subtitle_path = (
-                                final_subtitle_path
-                                if existing_subtitle_path is not None
-                                else _subtitle_path_with_status(final_subtitle_path, "processing")
-                            )
+                            if getattr(args, "update", False) and existing_subtitle_path is not None:
+                                subtitle_path = existing_subtitle_path
+                            elif existing_subtitle_path is not None:
+                                subtitle_path = final_subtitle_path
+                            else:
+                                subtitle_path = _subtitle_path_with_status(final_subtitle_path, "processing")
                             job = _BatchPipelineJob(
                                 movie_path,
                                 subtitle_path,
                                 existing_subtitle_path,
                                 final_subtitle_path,
+                                retry_intermediate=bool(getattr(args, "update", False) and existing_subtitle_path),
                             )
                             jobs.append(job)
 
@@ -819,11 +938,13 @@ def _process_batch_pipeline(
                             if not args.no_sync or save_extracted:
                                 if save_extracted:
                                     reference_future = extraction_executor.submit(
-                                        read_reference_subtitles,
+                                        _read_sync_references if not args.no_sync else read_reference_subtitles,
                                         movie_path,
                                         True,
                                         args.subdir,
                                     )
+                                elif not args.no_sync:
+                                    reference_future = extraction_executor.submit(_read_sync_references, movie_path)
                                 else:
                                     reference_future = extraction_executor.submit(read_reference_subtitles, movie_path)
                                 active[reference_future] = (job, "references")
@@ -841,7 +962,16 @@ def _process_batch_pipeline(
                                 active[sync_future] = (job, "synchronize")
 
                         while active:
-                            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                            completed, _ = _wait_for_batch_completion(
+                                active,
+                                (
+                                    extraction_executor,
+                                    ocr_executor,
+                                    ocr_extraction_executor,
+                                    download_executor,
+                                    synchronization_executor,
+                                ),
+                            )
                             for future in completed:
                                 job, stage = active.pop(future)
                                 try:
@@ -882,7 +1012,7 @@ def _process_batch_pipeline(
                                         )
                                         if (
                                             result.alignment_failed
-                                            and job.existing_subtitle_path is None
+                                            and (job.existing_subtitle_path is None or job.retry_intermediate)
                                             and args.src is None
                                         ):
                                             job.alignment_succeeded = _try_alternative_catalog_subtitles(
@@ -899,6 +1029,17 @@ def _process_batch_pipeline(
                                             )
                                             if args.signature and append_signature(job.subtitle_path, args.signature):
                                                 log.log(PROGRESS_LEVEL, "Appended subtitle signature")
+                                        if (
+                                            result.alignment_failed
+                                            and not job.alignment_succeeded
+                                            and (job.existing_subtitle_path is None or job.retry_intermediate)
+                                            and args.src is None
+                                        ):
+                                            job.alass_applied = _try_alass_alignment(
+                                                job.movie_path,
+                                                job.subtitle_path,
+                                                job.references or [],
+                                            )
                                 except Exception as error:
                                     if stage in ("ocr", "ocr_extract"):
                                         if job.ocr_tracks is not None:
@@ -960,8 +1101,9 @@ def _process_batch_pipeline(
                                     language=args.lang,
                                     ocr_concurrency=1,
                                     references=job.references,
-                                    announce=job.existing_subtitle_path is not None,
-                                    existing_subtitle=job.existing_subtitle_path is not None,
+                                    announce=job.existing_subtitle_path is not None and not job.retry_intermediate,
+                                    existing_subtitle=job.existing_subtitle_path is not None
+                                    and not job.retry_intermediate,
                                     ocr_references=job.ocr_references,
                                     defer_signature_on_alignment_failure=(
                                         job.existing_subtitle_path is None and args.src is None
@@ -971,7 +1113,7 @@ def _process_batch_pipeline(
 
                             for job in jobs:
                                 if (
-                                    job.existing_subtitle_path is not None
+                                    (job.existing_subtitle_path is not None and not job.retry_intermediate)
                                     or job.finalized
                                     or job.download_code != EXIT_CODE_OK
                                     or not job.sync_scheduled
@@ -985,7 +1127,39 @@ def _process_batch_pipeline(
                                     exit_code = max(exit_code, EXIT_CODE_FAILED)
                                 job.finalized = True
 
+    if summary is not None:
+        for job in jobs:
+            if job.retry_intermediate or job.existing_subtitle_path is None:
+                if job.download_code != EXIT_CODE_OK:
+                    summary.append(("FAILED", job.movie_path))
+                elif job.alignment_succeeded:
+                    summary.append(("VERIFIED", job.final_subtitle_path))
+                elif job.alass_applied:
+                    summary.append(
+                        (
+                            "UNVERIFIED (alass timing only)",
+                            _subtitle_path_with_status(job.final_subtitle_path, "unverified"),
+                        )
+                    )
+                else:
+                    summary.append(("UNVERIFIED", _subtitle_path_with_status(job.final_subtitle_path, "unverified")))
+            elif job.alignment_succeeded:
+                summary.append(("VERIFIED", job.existing_subtitle_path))
+            else:
+                summary.append(("EXISTING", job.existing_subtitle_path))
+
     return exit_code
+
+
+def _log_run_summary(summary: List[Tuple[str, str]]) -> None:
+    log = logging.getLogger()
+    counts: Dict[str, int] = {}
+    for status, _ in summary:
+        counts[status] = counts.get(status, 0) + 1
+    totals = ", ".join("{} {}".format(count, status.casefold()) for status, count in sorted(counts.items()))
+    log.info("Run summary: %s", totals or "no files processed")
+    for status, file_path in summary:
+        log.info("%s: %s", status, file_path)
 
 
 def cli_main():
@@ -1015,15 +1189,34 @@ def cli_main():
                 raise ValueError("--target and --hash are only supported for a single video file")
             if args.src is not None and not path.isdir(args.src):
                 raise ValueError("--src must be a subtitle directory when processing a video directory")
+            if getattr(args, "update", False) and (args.no_sync or args.src is not None):
+                raise ValueError("--update cannot be used with --no-sync or --src")
             movie_paths = _collect_video_files(path.abspath(args.movie_path))
             if not movie_paths:
                 log.error("No supported video files found in {}".format(args.movie_path))
                 exit(EXIT_CODE_NO_SUCH_MOVIE)
             video_jobs: List[Tuple[str, Optional[str]]] = []
             pending_paths = []
+            summary: List[Tuple[str, str]] = []
             for movie_path in movie_paths:
                 _validate_extracted_subtitle_target(movie_path, args)
                 subtitle_path = get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix=args.suffix)
+                if getattr(args, "update", False):
+                    if path.exists(subtitle_path):
+                        summary.append(("SKIPPED", "{} (existing subtitle)".format(movie_path)))
+                        continue
+                    processing_path = _subtitle_path_with_status(subtitle_path, "processing")
+                    unverified_path = _subtitle_path_with_status(subtitle_path, "unverified")
+                    retry_path = next(
+                        (candidate for candidate in (processing_path, unverified_path) if path.exists(candidate)), None
+                    )
+                    if retry_path is None:
+                        video_jobs.append((movie_path, None))
+                        pending_paths.append(movie_path)
+                        continue
+                    video_jobs.append((movie_path, retry_path))
+                    pending_paths.append(movie_path)
+                    continue
                 existing_subtitle_path = subtitle_path if path.exists(subtitle_path) and args.src is None else None
                 video_jobs.append((movie_path, existing_subtitle_path))
                 if existing_subtitle_path is None:
@@ -1036,28 +1229,48 @@ def cli_main():
             )
             exit_code = EXIT_CODE_OK
             with browser_context as browser_catalog:
-                exit_code = _process_batch_pipeline(video_jobs, args, browser_catalog)
+                exit_code = _process_batch_pipeline(video_jobs, args, browser_catalog, summary=summary)
             if not pending_paths:
                 log.log(PROGRESS_LEVEL, "No videos need subtitles")
+            _log_run_summary(summary)
             exit(exit_code)
 
         if args.src is not None and (args.hash or args.catalog_url):
             raise ValueError("--hash and --catalog-url cannot be used with --src")
+        if getattr(args, "update", False) and (args.no_sync or args.src is not None):
+            raise ValueError("--update cannot be used with --no-sync or --src")
         movie_path = path.abspath(args.movie_path)
         _validate_extracted_subtitle_target(movie_path, args)
         subtitle_path = path.abspath(
             args.target or get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix=args.suffix)
         )
-        existing_subtitle_path = subtitle_path if path.exists(subtitle_path) and args.src is None else None
-        use_browser_catalog = existing_subtitle_path is None and args.src is None and args.browser_catalog
+        summary = []
+        if getattr(args, "update", False):
+            if path.exists(subtitle_path):
+                summary.append(("SKIPPED", "{} (existing subtitle)".format(movie_path)))
+                video_jobs = []
+            else:
+                processing_path = _subtitle_path_with_status(subtitle_path, "processing")
+                unverified_path = _subtitle_path_with_status(subtitle_path, "unverified")
+                retry_path = next(
+                    (candidate for candidate in (processing_path, unverified_path) if path.exists(candidate)), None
+                )
+                video_jobs = [(movie_path, retry_path)]
+        else:
+            existing_subtitle_path = subtitle_path if path.exists(subtitle_path) and args.src is None else None
+            video_jobs = [(movie_path, existing_subtitle_path)]
+        use_browser_catalog = (
+            any(existing_subtitle_path is None for _, existing_subtitle_path in video_jobs)
+            and args.src is None
+            and args.browser_catalog
+        )
         browser_context = NapiprojektBrowserCatalog() if use_browser_catalog else nullcontext(None)
         with browser_context as browser_catalog:
-            exit_code = _process_batch_pipeline(
-                [(movie_path, existing_subtitle_path)],
-                args,
-                browser_catalog,
-            )
+            exit_code = _process_batch_pipeline(video_jobs, args, browser_catalog, summary=summary)
+        _log_run_summary(summary)
         exit(exit_code)
+    except KeyboardInterrupt:
+        exit(130)
     except Exception as e:
         log.error("Parameters error: {}".format(e))
         exit(EXIT_CODE_WRONG_ARGS)

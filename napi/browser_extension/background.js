@@ -1,5 +1,6 @@
 const NATIVE_HOST = "com.napi_py.browser";
 const NAPIPROJEKT_URL = "https://www.napiprojekt.pl/";
+const CATALOG_PAGE_PATH_PREFIX = "/napisy1,7,0-dla-";
 let nativePort = null;
 let activeTabId = null;
 let activeBridgeUrl = null;
@@ -72,16 +73,50 @@ async function openCatalogPage(tabId, pageUrl) {
   const expected = new URL(pageUrl);
   const tab = await chrome.tabs.get(tabId);
   const current = tab.url ? new URL(tab.url) : null;
-  const normalizedPath = (pathname) => pathname.replace(/\/+$/, "") || "/";
   if (
     !current ||
     current.origin !== expected.origin ||
-    normalizedPath(current.pathname) !== normalizedPath(expected.pathname) ||
+    !sameCatalogPagePath(current.pathname, expected.pathname, CATALOG_PAGE_PATH_PREFIX) ||
     current.search !== expected.search
   ) {
     await chrome.tabs.update(tabId, { url: expected.href });
     await waitForTabComplete(tabId);
   }
+}
+
+function normalizePathname(pathname) {
+  try {
+    return decodeURIComponent(pathname)
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\/+$/, "")
+      .toLocaleLowerCase() || "/";
+  } catch {
+    return pathname.replace(/\/+$/, "").toLocaleLowerCase() || "/";
+  }
+}
+
+function sameCatalogPagePath(left, right, prefix) {
+  const normalizedLeft = normalizePathname(left);
+  const normalizedRight = normalizePathname(right);
+  if (normalizedLeft === normalizedRight) {
+    return true;
+  }
+  const normalizedPrefix = normalizePathname(prefix);
+  const pageKey = (pathname) => {
+    if (!pathname.startsWith(normalizedPrefix)) {
+      return null;
+    }
+    const suffix = pathname.slice(normalizedPrefix.length);
+    const id = suffix.match(/^(\d+)-/);
+    if (!id) {
+      return null;
+    }
+    const episode = suffix.match(/-s\d{2}e\d{2}$/);
+    return id[1] + (episode ? episode[0] : "");
+  };
+  const leftKey = pageKey(normalizedLeft);
+  return leftKey !== null && leftKey === pageKey(normalizedRight);
 }
 
 async function runJob(job) {
@@ -110,7 +145,11 @@ async function runJob(job) {
 
 async function searchInPage(job) {
   const looksLikeChallenge = (text) => {
-    const normalized = text.toLowerCase();
+    const documentContent = new DOMParser().parseFromString(text, "text/html");
+    documentContent.querySelectorAll("script, style, noscript").forEach((element) => element.remove());
+    const normalized = (documentContent.body?.innerText || documentContent.body?.textContent || text)
+      .toLowerCase()
+      .replace(/\s+/g, " ");
     return ["captcha", "verify you are human", "checking your browser", "security check"].some((part) =>
       normalized.includes(part)
     );
@@ -118,6 +157,39 @@ async function searchInPage(job) {
   const fetchText = async (url, options) => {
     const response = await fetch(url, { credentials: "same-origin", ...options });
     return { status: response.status, text: await response.text() };
+  };
+  const normalizedPath = (pathname) => {
+    try {
+      return decodeURIComponent(pathname)
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\/+$/, "")
+        .toLocaleLowerCase() || "/";
+    } catch {
+      return pathname.replace(/\/+$/, "").toLocaleLowerCase() || "/";
+    }
+  };
+  const sameCatalogPagePath = (left, right, prefix) => {
+    const normalizedLeft = normalizedPath(left);
+    const normalizedRight = normalizedPath(right);
+    if (normalizedLeft === normalizedRight) {
+      return true;
+    }
+    const normalizedPrefix = normalizedPath(prefix);
+    const pageKey = (pathname) => {
+      if (!pathname.startsWith(normalizedPrefix)) {
+        return null;
+      }
+      const suffix = pathname.slice(normalizedPrefix.length);
+      const id = suffix.match(/^(\d+)-/);
+      if (!id) {
+        return null;
+      }
+      const episode = suffix.match(/-s\d{2}e\d{2}$/);
+      return id[1] + (episode ? episode[0] : "");
+    };
+    const leftKey = pageKey(normalizedLeft);
+    return leftKey !== null && leftKey === pageKey(normalizedRight);
   };
   const parseDuration = (value) => {
     const match = value.match(/(?:^|\D)(\d{1,2}):(\d{2})(?::(\d{2}))?/);
@@ -203,10 +275,13 @@ async function searchInPage(job) {
       }
       const catalogUrl = requestedUrl.href;
       const currentUrl = new URL(location.href);
-      const normalizedPath = (pathname) => pathname.replace(/\/+$/, "") || "/";
       if (
         currentUrl.origin === requestedUrl.origin &&
-        normalizedPath(currentUrl.pathname) === normalizedPath(requestedUrl.pathname) &&
+        sameCatalogPagePath(
+          currentUrl.pathname,
+          requestedUrl.pathname,
+          CATALOG_PAGE_PATH_PREFIX
+        ) &&
         currentUrl.search === requestedUrl.search
       ) {
         const pageText = document.body ? document.body.innerText : "";
@@ -221,6 +296,7 @@ async function searchInPage(job) {
         return {
           request_id: job.request_id,
           status: "ok",
+          catalog_url: catalogUrl,
           candidates: parseCandidates(document.documentElement.outerHTML)
         };
       }
@@ -246,87 +322,190 @@ async function searchInPage(job) {
           message: "Napiprojekt catalog page returned HTTP " + catalog.status
         };
       }
-      return { request_id: job.request_id, status: "ok", candidates };
+      return { request_id: job.request_id, status: "ok", catalog_url: catalogUrl, candidates };
     }
 
     if (job.resume_page_url) {
       const expected = new URL(job.resume_page_url);
       const prefix = new URL(job.catalog_page_prefix);
       const current = new URL(location.href);
-      if (
-        expected.origin === prefix.origin &&
-        expected.pathname.startsWith(prefix.pathname) &&
-        current.origin === expected.origin &&
-        current.pathname.replace(/\/+$/, "") === expected.pathname.replace(/\/+$/, "")
-      ) {
-        const candidates = parseCandidates(document.documentElement.outerHTML);
-        if (candidates.length) {
-          return { request_id: job.request_id, status: "ok", candidates };
-        }
+      if (expected.origin !== prefix.origin || !expected.pathname.startsWith(prefix.pathname)) {
+        return {
+          request_id: job.request_id,
+          status: "error",
+          message: "Invalid Napiprojekt verification resume page"
+        };
       }
+      if (
+        current.origin !== expected.origin ||
+        !sameCatalogPagePath(current.pathname, expected.pathname, prefix.pathname)
+      ) {
+        return {
+          request_id: job.request_id,
+          status: "verification",
+          message:
+            "Browser did not resume on the selected catalog page (current URL: " +
+            current.href +
+            ")",
+          resume_page_url: expected.href,
+          catalog_title: job.resume_catalog_title,
+          catalog_title_matcher: "filmweb-link-v2",
+          filmweb_id_match: job.resume_filmweb_id_match,
+          filmweb_link_url: job.resume_filmweb_link_url,
+          filmweb_title_match: job.resume_filmweb_title_match
+        };
+      }
+      if (looksLikeChallenge(document.body ? document.body.innerText : "")) {
+        return {
+          request_id: job.request_id,
+          status: "verification",
+          message: "Napiprojekt catalog page still shows a verification challenge",
+          resume_page_url: expected.href,
+          catalog_title: job.resume_catalog_title,
+          catalog_title_matcher: "filmweb-link-v2",
+          filmweb_id_match: job.resume_filmweb_id_match,
+          filmweb_link_url: job.resume_filmweb_link_url,
+          filmweb_title_match: job.resume_filmweb_title_match
+        };
+      }
+      const candidates = parseCandidates(document.documentElement.outerHTML);
+      return {
+        request_id: job.request_id,
+        status: "ok",
+        catalog_url: expected.href,
+        catalog_title: job.resume_catalog_title || document.title,
+        catalog_title_matcher: "filmweb-link-v2",
+        filmweb_id_match: job.resume_filmweb_id_match,
+        filmweb_link_url: job.resume_filmweb_link_url,
+        filmweb_title_match: job.resume_filmweb_title_match,
+        candidates
+      };
     }
 
-    const search = await fetchText(job.search_url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(job.form).toString()
-    });
-    const searchDocument = new DOMParser().parseFromString(search.text, "text/html");
     const normalizeCatalogText = (value) =>
       value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    const queryTitle = normalizeCatalogText(job.form.queryString || "");
-    const queryTokens = new Set(queryTitle.split(/\s+/).filter(Boolean));
+    const filmwebId = String(job.filmweb_id || "");
+    const filmwebTitles = Array.isArray(job.filmweb_titles)
+      ? job.filmweb_titles.map(normalizeCatalogText).filter(Boolean)
+      : [];
+    const searchTerms = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(job.filmweb_titles) ? job.filmweb_titles : []),
+          job.form.queryString || ""
+        ]
+          .map((value) => String(value).trim())
+          .filter(Boolean)
+      )
+    );
     const requestedYear = Number(job.form.queryYear) || null;
-    const titleLinks = Array.from(searchDocument.querySelectorAll("a.movieTitleCat[href]"));
     let titleLink = null;
     let bestTitleScore = null;
-    titleLinks.forEach((link, index) => {
-      const contextParts = [link.textContent || "", link.href];
-      let parent = link.parentElement;
-      for (let depth = 0; parent && depth < 2; depth += 1, parent = parent.parentElement) {
-        contextParts.push(parent.innerText || parent.textContent || "");
+    let selectedFilmwebTitleMatch = false;
+    let selectedFilmwebLinkMatch = null;
+    let selectedFilmwebLinkUrl = null;
+    let verificationMessage = null;
+    let searchErrorStatus = null;
+    const filmwebIdFromUrl = (value) => {
+      try {
+        const url = new URL(value);
+        if (!/(^|\.)filmweb\.pl$/.test(url.hostname) || !/\/(film|serial)\//.test(url.pathname)) {
+          return null;
+        }
+        const ids = Array.from(url.pathname.matchAll(/-(\d+)(?=\/|$)/g));
+        return ids.length ? ids[ids.length - 1][1] : null;
+      } catch {
+        return null;
       }
-      const rawContext = contextParts.join(" ");
-      const normalizedContext = normalizeCatalogText(rawContext);
-      const contextTokens = new Set(normalizedContext.split(/\s+/).filter(Boolean));
-      const years = (rawContext.match(/\b(?:19|20)\d{2}\b/g) || []).map(Number);
-      const score = [
-        requestedYear && years.includes(requestedYear) ? 1 : 0,
-        requestedYear && years.length && !years.includes(requestedYear) ? 0 : 1,
-        queryTitle && normalizedContext.includes(queryTitle) ? 1 : 0,
-        Array.from(queryTokens).filter((token) => contextTokens.has(token)).length,
-        -index
-      ];
-      let isBetter = !bestTitleScore;
-      if (bestTitleScore) {
-        for (let scoreIndex = 0; scoreIndex < score.length; scoreIndex += 1) {
-          if (score[scoreIndex] !== bestTitleScore[scoreIndex]) {
-            isBetter = score[scoreIndex] > bestTitleScore[scoreIndex];
-            break;
-          }
+    };
+    const relatedFilmwebUrls = (link) => {
+      let parent = link.parentElement;
+      for (let depth = 0; parent && depth < 8; depth += 1, parent = parent.parentElement) {
+        const urls = Array.from(parent.querySelectorAll("a[href]"))
+          .map((anchor) => anchor.href)
+          .filter((url) => filmwebIdFromUrl(url) !== null);
+        if (urls.length) {
+          return Array.from(new Set(urls));
         }
       }
-      if (isBetter) {
-        titleLink = link;
-        bestTitleScore = score;
+      return [];
+    };
+    for (const [searchIndex, searchTerm] of searchTerms.entries()) {
+      const searchForm = { ...job.form, queryString: searchTerm };
+      const search = await fetchText(job.search_url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(searchForm).toString()
+      });
+      const searchDocument = new DOMParser().parseFromString(search.text, "text/html");
+      if ((search.status === 403 || looksLikeChallenge(search.text)) && !titleLink) {
+        verificationMessage =
+          search.status === 403
+            ? "Napiprojekt search request returned HTTP 403"
+            : "Napiprojekt search response contains verification text (HTTP " + search.status + ")";
+        continue;
       }
-    });
-    if ((search.status === 403 || looksLikeChallenge(search.text)) && !titleLink) {
+      if (search.status >= 400) {
+        searchErrorStatus = search.status;
+        continue;
+      }
+      const queryTitle = normalizeCatalogText(searchTerm);
+      const queryTokens = new Set(queryTitle.split(/\s+/).filter(Boolean));
+      const titleLinks = Array.from(searchDocument.querySelectorAll("a.movieTitleCat[href]"));
+      titleLinks.forEach((link, index) => {
+        const normalizedTitle = normalizeCatalogText(link.textContent || "");
+        const normalizedLink = normalizeCatalogText((link.textContent || "") + " " + link.href);
+        const nearestContext = [link.textContent || "", link.href, link.parentElement?.innerText || ""].join(" ");
+        const contextTokens = new Set(normalizeCatalogText(nearestContext).split(/\s+/).filter(Boolean));
+        const years = (nearestContext.match(/\b(?:19|20)\d{2}r?\b/gi) || []).map((year) => Number(year.slice(0, 4)));
+        const filmwebTitleExact = filmwebTitles.some((title) => normalizedTitle === title);
+        const filmwebTitleContains = filmwebTitles.some(
+          (title) => normalizedTitle.includes(title) || normalizeCatalogText(link.href).includes(title)
+        );
+        const filmwebUrls = relatedFilmwebUrls(link);
+        const matchedFilmwebUrl = filmwebUrls.find((url) => filmwebIdFromUrl(url) === filmwebId) || null;
+        const score = [
+          matchedFilmwebUrl ? 1 : 0,
+          filmwebTitleExact ? 1 : 0,
+          filmwebTitleContains ? 1 : 0,
+          requestedYear && years.includes(requestedYear) ? 1 : 0,
+          requestedYear && years.length && !years.includes(requestedYear) ? 0 : 1,
+          queryTitle && normalizedLink.includes(queryTitle) ? 1 : 0,
+          Array.from(queryTokens).filter((token) => contextTokens.has(token)).length,
+          -searchIndex,
+          -index
+        ];
+        let isBetter = !bestTitleScore;
+        if (bestTitleScore) {
+          for (let scoreIndex = 0; scoreIndex < score.length; scoreIndex += 1) {
+            if (score[scoreIndex] !== bestTitleScore[scoreIndex]) {
+              isBetter = score[scoreIndex] > bestTitleScore[scoreIndex];
+              break;
+            }
+          }
+        }
+        if (isBetter) {
+          titleLink = link;
+          bestTitleScore = score;
+          selectedFilmwebTitleMatch = filmwebTitleExact || filmwebTitleContains;
+          selectedFilmwebLinkMatch = matchedFilmwebUrl ? true : filmwebUrls.length ? false : null;
+          selectedFilmwebLinkUrl = matchedFilmwebUrl || filmwebUrls[0] || null;
+        }
+      });
+    }
+    if (verificationMessage && !titleLink) {
       setTimeout(() => location.assign("https://www.napiprojekt.pl/"), 100);
       return {
         request_id: job.request_id,
         status: "verification",
-        message:
-          search.status === 403
-            ? "Napiprojekt search request returned HTTP 403"
-            : "Napiprojekt search response contains verification text (HTTP " + search.status + ")"
+        message: verificationMessage
       };
     }
-    if (search.status >= 400) {
+    if (!titleLink && searchErrorStatus) {
       return {
         request_id: job.request_id,
         status: "error",
-        message: "Napiprojekt search returned HTTP " + search.status
+        message: "Napiprojekt search returned HTTP " + searchErrorStatus
       };
     }
 
@@ -351,7 +530,12 @@ async function searchInPage(job) {
           catalog.status === 403
             ? "Napiprojekt catalog request returned HTTP 403"
             : "Napiprojekt catalog response contains verification text (HTTP " + catalog.status + ")",
-        resume_page_url: pageUrl
+        resume_page_url: pageUrl,
+        catalog_title: titleLink.textContent.trim(),
+        catalog_title_matcher: "filmweb-link-v2",
+        filmweb_id_match: selectedFilmwebLinkMatch,
+        filmweb_link_url: selectedFilmwebLinkUrl,
+        filmweb_title_match: selectedFilmwebTitleMatch
       };
     }
     if (catalog.status >= 400 && candidates.length === 0) {
@@ -361,7 +545,17 @@ async function searchInPage(job) {
         message: "Napiprojekt catalog page returned HTTP " + catalog.status
       };
     }
-    return { request_id: job.request_id, status: "ok", candidates };
+    return {
+      request_id: job.request_id,
+      status: "ok",
+      catalog_url: pageUrl,
+      catalog_title: titleLink.textContent.trim(),
+      catalog_title_matcher: "filmweb-link-v2",
+      filmweb_id_match: selectedFilmwebLinkMatch,
+      filmweb_link_url: selectedFilmwebLinkUrl,
+      filmweb_title_match: selectedFilmwebTitleMatch,
+      candidates
+    };
   } catch (error) {
     return { request_id: job.request_id, status: "error", message: error.message };
   }

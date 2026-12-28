@@ -6,7 +6,7 @@ authors = [{ name = "emkor93", email = "emkor93@gmail.com" }]
 license = { text = "GPL-3.0 License" }
 readme = "README.md"
 keywords = ["napiprojekt", "subs", "subtitles", "movie", "film"]
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.13,<3.14"
 dependencies = [
     "pylzma>=0.6.1,<0.7",
     "chardet>=5.2.0,<6",
@@ -30,6 +30,7 @@ ocr-gpu = [
     "rapidocr>=3.9,<3.11",
     "typing-extensions>=4.10,<5",
 ]
+whisperx = ["whisperx>=3.8.6,<4"]
 
 [project.scripts]
 napi-py = "napi.main:cli_main"
@@ -49,4 +50,4 @@ build-backend = "pdm.backend"
 
 [tool.black]
 line-length = 120
-target-version = ["py314"]
+target-version = ["py313"]

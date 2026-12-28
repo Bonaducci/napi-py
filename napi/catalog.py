@@ -1,8 +1,11 @@
+import json
+import logging
 import os
 import re
 import subprocess
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 from urllib import parse, request
@@ -14,8 +17,11 @@ from napi.media_tools import find_executable
 NAPIPROJEKT_ROOT = "https://www.napiprojekt.pl"
 CATALOG_SEARCH_URL = NAPIPROJEKT_ROOT + "/ajax/search_catalog.php"
 CATALOG_PAGE_PREFIX = NAPIPROJEKT_ROOT + "/napisy1,7,0-dla-"
+FILMWEB_SEARCH_URL = "https://www.filmweb.pl/api/v1/search"
+FILMWEB_ROOT = "https://www.filmweb.pl"
 VIDEO_DURATION_TOLERANCE_SECONDS = 45
 VIDEO_DURATION_TOLERANCE_RATIO = 0.01
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -26,14 +32,41 @@ class SubtitleCandidate:
     catalog_order: int
 
 
+@dataclass(frozen=True)
+class FilmwebMatch:
+    titles: Tuple[str, ...]
+    filmweb_id: Optional[str]
+    filmweb_url: Optional[str]
+
+
 class CatalogError(Exception):
     pass
+
+
+class CatalogVerificationError(CatalogError):
+    pass
+
+
+class _FilmwebMetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title: Optional[str] = None
+        self.url: Optional[str] = None
+
+    def handle_starttag(self, tag, attrs) -> None:
+        attributes = dict(attrs)
+        if tag == "meta" and (attributes.get("name") or "").casefold() == "title":
+            self.title = attributes.get("content")
+        elif tag == "meta" and (attributes.get("property") or "").casefold() == "og:url":
+            self.url = attributes.get("content")
+        elif tag == "link" and "canonical" in (attributes.get("rel") or "").casefold().split():
+            self.url = attributes.get("href")
 
 
 class _CatalogParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.title_links: List[Tuple[str, str, List[str]]] = []
+        self.title_links: List[Tuple[str, str, List[str], List[str]]] = []
         self.rows: List[Dict[str, Any]] = []
         self.row: Optional[Dict[str, Any]] = None
         self.in_paragraph = False
@@ -41,24 +74,31 @@ class _CatalogParser(HTMLParser):
         self.title_link_href: Optional[str] = None
         self.title_link_text: List[str] = []
         self.title_link_context: Optional[List[str]] = None
+        self.title_link_filmweb_urls: Optional[List[str]] = None
         self.context_stack: List[Dict[str, Any]] = []
 
     def handle_starttag(self, tag, attrs) -> None:
         attributes = dict(attrs)
         classes = attributes.get("class", "").split()
         if tag in {"article", "div", "li", "section", "tr"}:
-            self.context_stack.append({"tag": tag, "text": []})
+            self.context_stack.append({"tag": tag, "text": [], "filmweb_urls": []})
+        href = attributes.get("href", "")
+        if tag == "a" and re.search(r"https?://(?:www\.)?filmweb\.pl/(?:film|serial)/", href):
+            for frame in self.context_stack:
+                frame["filmweb_urls"].append(href)
         if tag == "a" and "movieTitleCat" in classes:
             self.title_link_href = attributes.get("href", "")
             self.title_link_text = []
-            self.title_link_context = next(
+            context = next(
                 (
-                    frame["text"]
+                    frame
                     for frame in reversed(self.context_stack)
                     if frame["tag"] in {"article", "div", "li", "section"}
                 ),
                 None,
             )
+            self.title_link_context = context["text"] if context else None
+            self.title_link_filmweb_urls = context["filmweb_urls"] if context else None
         if tag == "tr":
             self.row = {"attributes": [attributes.get("title", "")], "paragraphs": [], "text": [], "hashes": []}
         elif self.row is not None:
@@ -82,10 +122,18 @@ class _CatalogParser(HTMLParser):
             self.row = None
         elif tag == "a" and self.title_link_href is not None:
             context = self.title_link_context or self.title_link_text
-            self.title_links.append((self.title_link_href, " ".join(self.title_link_text).strip(), context))
+            self.title_links.append(
+                (
+                    self.title_link_href,
+                    " ".join(self.title_link_text).strip(),
+                    context,
+                    self.title_link_filmweb_urls if self.title_link_filmweb_urls is not None else [],
+                )
+            )
             self.title_link_href = None
             self.title_link_text = []
             self.title_link_context = None
+            self.title_link_filmweb_urls = None
         if tag in {"article", "div", "li", "section", "tr"}:
             for index in range(len(self.context_stack) - 1, -1, -1):
                 if self.context_stack[index]["tag"] == tag:
@@ -126,6 +174,47 @@ def parse_video_name(movie_path: str) -> Tuple[str, bool, Optional[int], Optiona
     return _clean_title(title), False, None, None, year
 
 
+def _title_aliases(title: str) -> Tuple[str, ...]:
+    parenthetical_titles = re.findall(r"\(([^()]*)\)", title)
+    primary_title = re.sub(r"\s*\([^()]*\)", " ", title)
+    aliases = []
+    seen = set()
+    for candidate in parenthetical_titles + [primary_title]:
+        candidate = _clean_title(candidate)
+        normalized = _normalize_catalog_text(candidate)
+        if candidate and normalized not in seen:
+            seen.add(normalized)
+            aliases.append(candidate)
+    return tuple(aliases)
+
+
+def _directory_title_hints(movie_path: str) -> Tuple[Optional[int], Tuple[str, ...]]:
+    parent_directory = os.path.dirname(os.path.abspath(movie_path))
+    if not parent_directory:
+        return None, ()
+    directory_title, _, _, _, directory_year = parse_video_name(parent_directory)
+    if directory_year is None:
+        return None, ()
+
+    video_title, _, _, _, _ = parse_video_name(movie_path)
+    aliases = _title_aliases(directory_title)
+    normalized_video_title = _normalize_catalog_text(video_title)
+    if not normalized_video_title or normalized_video_title not in {
+        _normalize_catalog_text(alias) for alias in aliases
+    }:
+        return None, ()
+    return directory_year, aliases
+
+
+def get_video_year(movie_path: str, year: Optional[int] = None) -> Optional[int]:
+    if year is not None:
+        return year
+    parsed_year = parse_video_name(movie_path)[4]
+    if parsed_year is not None:
+        return parsed_year
+    return _directory_title_hints(movie_path)[0]
+
+
 def _split_title_year(value: str) -> Tuple[str, Optional[int]]:
     year_matches = list(re.finditer(r"\b(19\d{2}|20\d{2})\b", value))
     if not year_matches:
@@ -164,11 +253,11 @@ def _download(url: str, data: Optional[bytes] = None) -> bytes:
 
 
 def catalog_search_data(movie_path: str, year: Optional[int] = None) -> Dict[str, str]:
-    title, is_episode, season, episode, parsed_year = parse_video_name(movie_path)
+    title, is_episode, _, _, _ = parse_video_name(movie_path)
     if not title:
         raise CatalogError("Could not infer a title from the video filename")
 
-    search_year = year if year is not None else parsed_year
+    search_year = get_video_year(movie_path, year=year)
     return {
         "queryString": title,
         "queryKind": "1" if is_episode else "2",
@@ -177,15 +266,148 @@ def catalog_search_data(movie_path: str, year: Optional[int] = None) -> Dict[str
     }
 
 
-def catalog_page_from_search_html(movie_path: str, html: str, year: Optional[int] = None) -> str:
-    title, is_episode, season, episode, parsed_year = parse_video_name(movie_path)
+@lru_cache(maxsize=128)
+def _filmweb_search_hit(query: str, entity_type: str) -> Tuple[Optional[str], Optional[str]]:
+    url = "{}?{}".format(
+        FILMWEB_SEARCH_URL,
+        parse.urlencode({"query": query, "type": entity_type, "page": 1, "pageSize": 10, "groupType": "web"}),
+    )
+    req = request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": "napi-py", "x-locale": "pl_PL"},
+    )
+    try:
+        with request.urlopen(req, timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, URLError, UnicodeDecodeError, ValueError) as error:
+        log.warning("Filmweb title lookup failed; using Napiprojekt title matching: %s", error)
+        return None, None
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("searchHits"), list):
+        log.warning("Filmweb returned invalid title search data; using Napiprojekt title matching")
+        return None, None
+
+    expected_title = _normalize_catalog_text(_split_title_year(query)[0])
+    fallback = None
+    for hit in payload["searchHits"]:
+        if not isinstance(hit, dict):
+            continue
+        hit_type = hit.get("type")
+        if isinstance(hit_type, str) and hit_type.casefold() != entity_type:
+            continue
+        title = hit.get("matchedTitle") or hit.get("name")
+        raw_id = hit.get("id")
+        filmweb_id = str(raw_id) if isinstance(raw_id, (int, str)) and str(raw_id).isdigit() else None
+        if isinstance(title, str) and title.strip():
+            candidate = (title.strip(), filmweb_id)
+            if _normalize_catalog_text(title) == expected_title:
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    return fallback if fallback is not None else (None, None)
+
+
+@lru_cache(maxsize=128)
+def _filmweb_page_metadata(
+    title: str, year: int, filmweb_id: str, entity_type: str
+) -> Tuple[Optional[str], Optional[str], Optional[int]]:
+    entity = "serial" if entity_type == "serial" else "film"
+    page_url = "{}/{}/{}-{}-{}".format(FILMWEB_ROOT, entity, parse.quote_plus(title), year, filmweb_id)
+    req = request.Request(
+        page_url,
+        headers={"Accept": "text/html", "User-Agent": "napi-py", "x-locale": "pl_PL"},
+    )
+    try:
+        with request.urlopen(req, timeout=10) as response:
+            html = response.read().decode("utf-8", errors="replace")
+            final_url = response.geturl()
+    except (OSError, URLError) as error:
+        log.warning("Filmweb details lookup failed; using matched title: %s", error)
+        return None, None, None
+
+    parser = _FilmwebMetadataParser()
+    parser.feed(html)
+    local_title = parser.title.split("|", 1)[0].strip() if parser.title else None
+    canonical_url = parser.url or final_url
+    page_year_match = re.search(r"\b(?:19|20)\d{2}\b", parser.title or "")
+    if page_year_match is None:
+        page_year_match = re.search(r"(?:19|20)\d{2}", urlparse(canonical_url).path)
+    page_year = int(page_year_match.group(0)) if page_year_match else None
+    return local_title, canonical_url, page_year
+
+
+def search_filmweb_match(movie_path: str, year: Optional[int] = None) -> FilmwebMatch:
+    title, is_episode, _, _, _ = parse_video_name(movie_path)
+    if not title:
+        return FilmwebMatch((), None, None)
+    search_year = get_video_year(movie_path, year=year)
+    entity_type = "serial" if is_episode else "film"
+    _, directory_aliases = _directory_title_hints(movie_path)
+    search_titles = list(directory_aliases) + [title]
+    normalized_search_titles = []
+    seen_search_titles = set()
+    for candidate in search_titles:
+        normalized = _normalize_catalog_text(candidate)
+        if normalized and normalized not in seen_search_titles:
+            normalized_search_titles.append(candidate)
+            seen_search_titles.add(normalized)
+
+    fallback = None
+    for search_title in normalized_search_titles:
+        query = "{} {}".format(search_title, search_year) if search_year is not None else search_title
+        matched_title, filmweb_id = _filmweb_search_hit(query, entity_type)
+        if not matched_title:
+            continue
+        local_title = None
+        filmweb_url = None
+        page_year = None
+        if search_year is not None and filmweb_id is not None:
+            local_title, filmweb_url, page_year = _filmweb_page_metadata(
+                matched_title, search_year, filmweb_id, entity_type
+            )
+        titles = []
+        seen_titles = set()
+        for title_candidate in (local_title, matched_title, *directory_aliases, title):
+            normalized = _normalize_catalog_text(title_candidate) if title_candidate else ""
+            if title_candidate and normalized not in seen_titles:
+                titles.append(title_candidate)
+                seen_titles.add(normalized)
+        candidate_match = FilmwebMatch(tuple(titles), filmweb_id, filmweb_url)
+        if page_year is not None and page_year != search_year:
+            continue
+        if fallback is None:
+            fallback = candidate_match
+        if search_year is None or page_year is not None:
+            fallback = candidate_match
+            break
+
+    log.info(
+        "Filmweb matched Napiprojekt search title: %s%s",
+        ", ".join(fallback.titles) if fallback else "",
+        " (Filmweb ID: {})".format(fallback.filmweb_id) if fallback and fallback.filmweb_id else "",
+    )
+    return fallback or FilmwebMatch((), None, None)
+
+
+def search_filmweb_titles(movie_path: str, year: Optional[int] = None) -> List[str]:
+    return list(search_filmweb_match(movie_path, year=year).titles)
+
+
+def catalog_page_from_search_html(
+    movie_path: str,
+    html: str,
+    year: Optional[int] = None,
+    preferred_titles: Optional[List[str]] = None,
+    preferred_filmweb_id: Optional[str] = None,
+) -> str:
+    title, is_episode, season, episode, _ = parse_video_name(movie_path)
     parser = _CatalogParser()
     parser.feed(html)
     if not parser.title_links:
         raise CatalogError("Napiprojekt did not return a catalog title for {!r}".format(title))
 
-    search_year = year if year is not None else parsed_year
-    href, _, _ = _best_catalog_title(parser.title_links, title, search_year)
+    search_year = get_video_year(movie_path, year=year)
+    href, _, _, _ = _best_catalog_title(parser.title_links, title, search_year, preferred_titles, preferred_filmweb_id)
     slug = href.rsplit("napisy-", 1)[-1].strip("/")
     page_url = CATALOG_PAGE_PREFIX + slug
     if is_episode and season is not None and episode is not None:
@@ -194,9 +416,49 @@ def catalog_page_from_search_html(movie_path: str, html: str, year: Optional[int
 
 
 def _find_catalog_page(movie_path: str, year: Optional[int] = None) -> str:
-    form = parse.urlencode(catalog_search_data(movie_path, year=year)).encode("utf-8")
-    search_html = _download(CATALOG_SEARCH_URL, data=form).decode("utf-8", errors="replace")
-    return catalog_page_from_search_html(movie_path, search_html, year=year)
+    match = search_filmweb_match(movie_path, year=year)
+    search_data = catalog_search_data(movie_path, year=year)
+    original_query = search_data["queryString"]
+    search_year = int(search_data["queryYear"]) if search_data["queryYear"] else None
+    queries = list(match.titles) + [original_query]
+    best_page_url = None
+    for query in dict.fromkeys(queries):
+        form_data = dict(search_data, queryString=query)
+        form = parse.urlencode(form_data).encode("utf-8")
+        search_html = _download(CATALOG_SEARCH_URL, data=form).decode("utf-8", errors="replace")
+        parser = _CatalogParser()
+        parser.feed(search_html)
+        if not parser.title_links:
+            continue
+        selected = _best_catalog_title(
+            parser.title_links,
+            original_query,
+            search_year,
+            list(match.titles),
+            match.filmweb_id,
+        )
+        href = selected[0]
+        if match.filmweb_id and any(_filmweb_id_from_url(url) == match.filmweb_id for url in selected[3]):
+            return _catalog_page_url(movie_path, href)
+        if best_page_url is None:
+            best_page_url = _catalog_page_url(movie_path, href)
+    if best_page_url is not None:
+        return best_page_url
+    raise CatalogError("Napiprojekt did not return a catalog title for {!r}".format(parse_video_name(movie_path)[0]))
+
+
+def _catalog_page_url(movie_path: str, href: str) -> str:
+    _, is_episode, season, episode, _ = parse_video_name(movie_path)
+    slug = href.rsplit("napisy-", 1)[-1].strip("/")
+    page_url = CATALOG_PAGE_PREFIX + slug
+    if is_episode and season is not None and episode is not None:
+        page_url += "-s{:02d}e{:02d}".format(season, episode)
+    return page_url
+
+
+def _filmweb_id_from_url(url: str) -> Optional[str]:
+    match = re.search(r"/(?:film|serial)/.+-(\d+)(?:/|$)", url)
+    return match.group(1) if match else None
 
 
 def _normalize_catalog_text(value: str) -> str:
@@ -205,26 +467,46 @@ def _normalize_catalog_text(value: str) -> str:
 
 
 def _best_catalog_title(
-    title_links: List[Tuple[str, str, List[str]]], title: str, year: Optional[int]
-) -> Tuple[str, str, List[str]]:
+    title_links: List[Tuple[str, str, List[str], List[str]]],
+    title: str,
+    year: Optional[int],
+    preferred_titles: Optional[List[str]] = None,
+    preferred_filmweb_id: Optional[str] = None,
+) -> Tuple[str, str, List[str], List[str]]:
     query = _normalize_catalog_text(title)
     query_tokens = set(query.split())
+    normalized_preferred_titles = [_normalize_catalog_text(value) for value in preferred_titles or []]
 
-    def score(index: int, link: Tuple[str, str, List[str]]):
-        href, link_title, context_parts = link
+    def score(index: int, link: Tuple[str, str, List[str], List[str]]):
+        href, link_title, context_parts, filmweb_urls = link
         context = " ".join((href, link_title, *context_parts))
-        normalized_context = _normalize_catalog_text(context)
-        context_tokens = set(normalized_context.split())
-        years = {int(value) for value in re.findall(r"\b(?:19|20)\d{2}\b", context)}
+        normalized_link_title = _normalize_catalog_text(link_title)
+        normalized_link = _normalize_catalog_text("{} {}".format(link_title, href))
+        link_tokens = set(normalized_link.split())
+        context_tokens = set(_normalize_catalog_text(context).split())
+        years = {int(value[:4]) for value in re.findall(r"\b(?:19|20)\d{2}r?\b", context, re.IGNORECASE)}
         year_matches = year is not None and year in years
         year_conflicts = year is not None and bool(years) and year not in years
-        title_matches = bool(query) and query in normalized_context
-        token_matches = len(query_tokens.intersection(context_tokens))
+        preferred_title_matches = any(
+            normalized_link_title == value or _normalize_catalog_text(href) == value
+            for value in normalized_preferred_titles
+        )
+        preferred_title_contains = any(value in normalized_link for value in normalized_preferred_titles)
+        title_matches = bool(query) and query in normalized_link
+        token_matches = len(query_tokens.intersection(link_tokens))
+        context_token_matches = len(query_tokens.intersection(context_tokens))
+        filmweb_id_matches = preferred_filmweb_id is not None and any(
+            _filmweb_id_from_url(url) == preferred_filmweb_id for url in filmweb_urls
+        )
         return (
+            filmweb_id_matches,
+            preferred_title_matches,
+            preferred_title_contains,
             year_matches,
             not year_conflicts,
             title_matches,
             token_matches,
+            context_token_matches,
             -index,
         )
 
@@ -318,6 +600,7 @@ def search_candidates(
     else:
         page_url = _find_catalog_page(movie_path, year=year)
 
+    log.info("Using Napiprojekt catalog page: %s", page_url)
     html = _download(page_url).decode("utf-8", errors="replace")
     candidates = _catalog_candidates(html)
     return rank_candidates(candidates)
@@ -445,7 +728,7 @@ def get_video_frame_rate(movie_path: str) -> float:
         try:
             numerator, denominator = value.split("/", 1)
             frame_rate = float(numerator) / float(denominator)
-        except ValueError, ZeroDivisionError:
+        except (ValueError, ZeroDivisionError):
             continue
         if frame_rate > 0:
             return frame_rate

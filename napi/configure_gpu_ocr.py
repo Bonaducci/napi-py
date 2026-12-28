@@ -50,8 +50,28 @@ def main() -> None:
         capture_output=True,
         text=True,
     ).stdout
-    if not re.search(r"^\s*[-*]?\s*{}:".format(re.escape(GPU_ENVIRONMENT)), environments, re.MULTILINE):
-        subprocess.run(["pdm", "venv", "create", "--name", GPU_ENVIRONMENT], check=True)
+    environment_exists = re.search(r"^\s*[-*]?\s*{}:".format(re.escape(GPU_ENVIRONMENT)), environments, re.MULTILINE)
+    create_environment = ["pdm", "venv", "create", "--name", GPU_ENVIRONMENT]
+    if environment_exists:
+        environment_version = subprocess.run(
+            [
+                "pdm",
+                "run",
+                "--venv",
+                GPU_ENVIRONMENT,
+                "python",
+                "-c",
+                "import sys; print('{}.{}'.format(sys.version_info.major, sys.version_info.minor))",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if environment_version != "{}.{}".format(sys.version_info.major, sys.version_info.minor):
+            create_environment.append("--force")
+    create_environment.append(sys.executable)
+    if not environment_exists or "--force" in create_environment:
+        subprocess.run(create_environment, check=True)
 
     subprocess.run(
         [

@@ -11,10 +11,12 @@ from napi.catalog import (
     CATALOG_PAGE_PREFIX,
     CATALOG_SEARCH_URL,
     CatalogError,
+    CatalogVerificationError,
     SubtitleCandidate,
     catalog_search_data,
     parse_video_name,
     rank_candidates,
+    search_filmweb_match,
     validate_catalog_url,
 )
 from napi.logging_utils import PROGRESS_LEVEL
@@ -83,10 +85,40 @@ class NapiprojektBrowserCatalog:
             "season": season,
             "episode": episode,
         }
+        filmweb_match = None
+        filmweb_titles: List[str] = []
         if catalog_url is not None:
             job["catalog_url"] = catalog_url
+        else:
+            filmweb_match = search_filmweb_match(movie_path, year=year)
+            filmweb_titles = list(filmweb_match.titles)
+            if filmweb_titles:
+                job["filmweb_titles"] = filmweb_titles
+            if filmweb_match.filmweb_id is not None:
+                job["filmweb_id"] = filmweb_match.filmweb_id
+            if filmweb_match.filmweb_url is not None:
+                job["filmweb_url"] = filmweb_match.filmweb_url
         response = bridge.request(job)
         if response.get("status") == "verification":
+            verification_message = response.get("message") or "Napiprojekt verification is required"
+            verification_page = response.get("resume_page_url")
+            if isinstance(verification_page, str):
+                log.warning("Napiprojekt verification required on catalog page: %s", verification_page)
+            else:
+                log.warning("Napiprojekt verification required: %s", verification_message)
+            resume_metadata = {
+                key: response[key]
+                for key in (
+                    "catalog_title",
+                    "catalog_title_matcher",
+                    "filmweb_id_match",
+                    "filmweb_link_url",
+                    "filmweb_title_match",
+                )
+                if key in response
+            }
+            for key, value in resume_metadata.items():
+                job["resume_" + key] = value
             resume_page_url = response.get("resume_page_url")
             if isinstance(resume_page_url, str):
                 try:
@@ -103,6 +135,14 @@ class NapiprojektBrowserCatalog:
                     raise
                 self._verification_acknowledged = True
             response = bridge.request(job)
+            for key, value in resume_metadata.items():
+                response.setdefault(key, value)
+            if response.get("status") == "verification":
+                detail = response.get("message") or verification_message
+                raise CatalogVerificationError(
+                    "Napiprojekt verification is still required after retry; "
+                    "complete the browser challenge and run again: {}".format(detail)
+                )
         if response.get("status") != "ok":
             detail = response.get("message") or response.get("status") or "unknown browser response"
             raise CatalogError("Napiprojekt browser search failed: {}".format(detail))
@@ -110,6 +150,34 @@ class NapiprojektBrowserCatalog:
         candidate_data = response.get("candidates")
         if not isinstance(candidate_data, list):
             raise CatalogError("Napiprojekt browser returned an invalid candidate list")
+
+        selected_catalog_url = response.get("catalog_url", catalog_url)
+        if isinstance(selected_catalog_url, str):
+            validate_catalog_url(selected_catalog_url)
+            log.info("Using Napiprojekt catalog page: %s", selected_catalog_url)
+        selected_catalog_title = response.get("catalog_title")
+        if isinstance(selected_catalog_title, str):
+            log.info("Napiprojekt selected title: %s", selected_catalog_title)
+        filmweb_link_url = response.get("filmweb_link_url")
+        if isinstance(filmweb_link_url, str):
+            log.info("Napiprojekt result Filmweb link: %s", filmweb_link_url)
+        if filmweb_match and filmweb_match.filmweb_url:
+            log.info("Filmweb reference: %s", filmweb_match.filmweb_url)
+        if filmweb_titles and response.get("catalog_title_matcher") != "filmweb-link-v2":
+            log.warning("Browser extension is outdated; reload it to apply Filmweb title and link matching")
+        elif filmweb_match and response.get("filmweb_id_match") is True:
+            log.info("Napiprojekt result matches the Filmweb movie ID %s", filmweb_match.filmweb_id)
+        elif filmweb_match and response.get("filmweb_id_match") is False:
+            log.warning(
+                "Napiprojekt result does not link to the Filmweb movie ID %s",
+                filmweb_match.filmweb_id,
+            )
+        elif filmweb_titles and response.get("filmweb_title_match") is False:
+            log.warning(
+                "Napiprojekt selected title %r does not match the Filmweb titles %r",
+                selected_catalog_title,
+                filmweb_titles,
+            )
 
         candidates = []
         for order, item in enumerate(candidate_data):
