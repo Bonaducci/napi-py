@@ -383,7 +383,13 @@ async function searchInPage(job) {
     }
 
     const normalizeCatalogText = (value) =>
-      value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      value
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/['’]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
     const filmwebId = String(job.filmweb_id || "");
     const filmwebTitles = Array.isArray(job.filmweb_titles)
       ? job.filmweb_titles.map(normalizeCatalogText).filter(Boolean)
@@ -454,15 +460,31 @@ async function searchInPage(job) {
       const titleLinks = Array.from(searchDocument.querySelectorAll("a.movieTitleCat[href]"));
       titleLinks.forEach((link, index) => {
         const normalizedTitle = normalizeCatalogText(link.textContent || "");
-        const normalizedLink = normalizeCatalogText((link.textContent || "") + " " + link.href);
-        const nearestContext = [link.textContent || "", link.href, link.parentElement?.innerText || ""].join(" ");
+        const filmwebUrls = relatedFilmwebUrls(link);
+        const filmwebContext = filmwebUrls
+          .map((url) => {
+            try {
+              return decodeURIComponent(new URL(url).pathname.replace(/\+/g, " "));
+            } catch {
+              return url;
+            }
+          })
+          .join(" ");
+        const normalizedLink = normalizeCatalogText(
+          (link.textContent || "") + " " + link.href + " " + filmwebContext
+        );
+        const nearestContext = [
+          link.textContent || "",
+          link.href,
+          link.parentElement?.innerText || "",
+          filmwebContext
+        ].join(" ");
         const contextTokens = new Set(normalizeCatalogText(nearestContext).split(/\s+/).filter(Boolean));
         const years = (nearestContext.match(/\b(?:19|20)\d{2}r?\b/gi) || []).map((year) => Number(year.slice(0, 4)));
         const filmwebTitleExact = filmwebTitles.some((title) => normalizedTitle === title);
         const filmwebTitleContains = filmwebTitles.some(
           (title) => normalizedTitle.includes(title) || normalizeCatalogText(link.href).includes(title)
         );
-        const filmwebUrls = relatedFilmwebUrls(link);
         const matchedFilmwebUrl = filmwebUrls.find((url) => filmwebIdFromUrl(url) === filmwebId) || null;
         const score = [
           matchedFilmwebUrl ? 1 : 0,

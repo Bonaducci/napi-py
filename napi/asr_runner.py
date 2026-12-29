@@ -178,8 +178,8 @@ def _worker_transcribe(job: Dict[str, object], args: argparse.Namespace) -> List
                 condition_on_previous_text=False,
                 **batch_options,
             )
-        if args.backend == "stable-ts" and getattr(args, "refine_asr", False) and result.segments:
-            result = model_bundle.refine(audio, result, verbose=None, only_voice_freq=True)
+            if args.backend == "stable-ts" and getattr(args, "refine_asr", False) and result.segments:
+                result = model_bundle.refine(audio, result, verbose=None, only_voice_freq=True)
         raw_segments = result.segments
 
     raw_duration = job.get("duration")

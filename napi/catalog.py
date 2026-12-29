@@ -217,6 +217,10 @@ def get_video_year(movie_path: str, year: Optional[int] = None) -> Optional[int]
 
 
 def _split_title_year(value: str) -> Tuple[str, Optional[int]]:
+    leading_year = re.match(r"^\s*(19\d{2}|20\d{2})\s*[-–—]\s+(.+)$", value)
+    if leading_year:
+        return leading_year.group(2).strip(), int(leading_year.group(1))
+
     year_matches = list(re.finditer(r"\b(19\d{2}|20\d{2})\b", value))
     if not year_matches:
         return value, None
@@ -354,41 +358,55 @@ def search_filmweb_match(movie_path: str, year: Optional[int] = None) -> Filmweb
             seen_search_titles.add(normalized)
 
     fallback = None
+    fallback_is_exact = False
     for search_title in normalized_search_titles:
-        query = "{} {}".format(search_title, search_year) if search_year is not None else search_title
-        matched_title, filmweb_id = _filmweb_search_hit(query, entity_type)
-        if not matched_title:
-            continue
-        local_title = None
-        filmweb_url = None
-        page_year = None
-        if search_year is not None and filmweb_id is not None:
-            local_title, filmweb_url, page_year = _filmweb_page_metadata(
-                matched_title, search_year, filmweb_id, entity_type
-            )
-        titles = []
-        seen_titles = set()
-        for title_candidate in (local_title, matched_title, *directory_aliases, title):
-            normalized = _normalize_catalog_text(title_candidate) if title_candidate else ""
-            if title_candidate and normalized not in seen_titles:
-                titles.append(title_candidate)
-                seen_titles.add(normalized)
-        candidate_match = FilmwebMatch(tuple(titles), filmweb_id, filmweb_url)
-        if page_year is not None and page_year != search_year:
-            continue
-        if fallback is None:
-            fallback = candidate_match
-        if search_year is None or page_year is not None:
-            fallback = candidate_match
+        for query_title in _filmweb_search_query_variants(search_title):
+            query = "{} {}".format(query_title, search_year) if search_year is not None else query_title
+            matched_title, filmweb_id = _filmweb_search_hit(query, entity_type)
+            if not matched_title:
+                continue
+            exact_title_match = _normalize_catalog_text(matched_title) == _normalize_catalog_text(search_title)
+            local_title = None
+            filmweb_url = None
+            page_year = None
+            if search_year is not None and filmweb_id is not None:
+                local_title, filmweb_url, page_year = _filmweb_page_metadata(
+                    matched_title, search_year, filmweb_id, entity_type
+                )
+            titles = []
+            seen_titles = set()
+            for title_candidate in (local_title, matched_title, *directory_aliases, title):
+                normalized = _normalize_catalog_text(title_candidate) if title_candidate else ""
+                if title_candidate and normalized not in seen_titles:
+                    titles.append(title_candidate)
+                    seen_titles.add(normalized)
+            candidate_match = FilmwebMatch(tuple(titles), filmweb_id, filmweb_url)
+            if page_year is not None and page_year != search_year:
+                continue
+            if fallback is None or (exact_title_match and not fallback_is_exact):
+                fallback = candidate_match
+                fallback_is_exact = exact_title_match
+            if exact_title_match and (search_year is None or page_year is not None):
+                fallback = candidate_match
+                fallback_is_exact = True
+                break
+        if fallback_is_exact and fallback and (search_year is None or fallback.filmweb_url is not None):
             break
 
-    log.log(
-        PROGRESS_LEVEL,
-        "%s | Filmweb matched Napiprojekt search title: %s%s",
-        os.path.basename(movie_path),
-        ", ".join(fallback.titles) if fallback else "",
-        " (Filmweb ID: {})".format(fallback.filmweb_id) if fallback and fallback.filmweb_id else "",
-    )
+    if fallback:
+        log.log(
+            PROGRESS_LEVEL,
+            "%s | Filmweb matched Napiprojekt search title: %s%s",
+            os.path.basename(movie_path),
+            ", ".join(fallback.titles),
+            " (Filmweb ID: {})".format(fallback.filmweb_id) if fallback.filmweb_id else "",
+        )
+    else:
+        log.log(
+            PROGRESS_LEVEL,
+            "%s | Filmweb title search returned no match",
+            os.path.basename(movie_path),
+        )
     return fallback or FilmwebMatch((), None, None)
 
 
@@ -425,6 +443,7 @@ def _find_catalog_page(movie_path: str, year: Optional[int] = None) -> str:
     search_year = int(search_data["queryYear"]) if search_data["queryYear"] else None
     queries = list(match.titles) + [original_query]
     best_page_url = None
+    best_selection = None
     for query in dict.fromkeys(queries):
         form_data = dict(search_data, queryString=query)
         form = parse.urlencode(form_data).encode("utf-8")
@@ -442,12 +461,25 @@ def _find_catalog_page(movie_path: str, year: Optional[int] = None) -> str:
         )
         href = selected[0]
         if match.filmweb_id and any(_filmweb_id_from_url(url) == match.filmweb_id for url in selected[3]):
+            _log_catalog_title_selection(movie_path, selected)
             return _catalog_page_url(movie_path, href)
         if best_page_url is None:
             best_page_url = _catalog_page_url(movie_path, href)
+            best_selection = selected
     if best_page_url is not None:
+        if best_selection is not None:
+            _log_catalog_title_selection(movie_path, best_selection)
         return best_page_url
     raise CatalogError("Napiprojekt did not return a catalog title for {!r}".format(parse_video_name(movie_path)[0]))
+
+
+def _log_catalog_title_selection(movie_path: str, selected: Tuple[str, str, List[str], List[str]]) -> None:
+    filename = os.path.basename(movie_path)
+    log.log(PROGRESS_LEVEL, "%s | Napiprojekt selected title: %s", filename, selected[1])
+    if selected[3]:
+        log.log(PROGRESS_LEVEL, "%s | Napiprojekt result Filmweb link: %s", filename, selected[3][0])
+    else:
+        log.log(PROGRESS_LEVEL, "%s | Napiprojekt result has no linked Filmweb page", filename)
 
 
 def _catalog_page_url(movie_path: str, href: str) -> str:
@@ -466,7 +498,19 @@ def _filmweb_id_from_url(url: str) -> Optional[str]:
 
 def _normalize_catalog_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii").casefold()
+    normalized = normalized.replace("'", "")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _filmweb_search_query_variants(title: str) -> List[str]:
+    words = title.split()
+    variants = [title]
+    for index, word in enumerate(words):
+        if len(word) > 3 and word[-1].casefold() == "s" and word[-2].isalpha() and "'" not in word:
+            variant_words = words.copy()
+            variant_words[index] = word[:-1] + "'s"
+            variants.append(" ".join(variant_words))
+    return list(dict.fromkeys(variants))
 
 
 def _best_catalog_title(
@@ -482,9 +526,10 @@ def _best_catalog_title(
 
     def score(index: int, link: Tuple[str, str, List[str], List[str]]):
         href, link_title, context_parts, filmweb_urls = link
-        context = " ".join((href, link_title, *context_parts))
+        filmweb_context = " ".join(parse.unquote_plus(urlparse(url).path) for url in filmweb_urls)
+        context = " ".join((href, link_title, *context_parts, filmweb_context))
         normalized_link_title = _normalize_catalog_text(link_title)
-        normalized_link = _normalize_catalog_text("{} {}".format(link_title, href))
+        normalized_link = _normalize_catalog_text("{} {} {}".format(link_title, href, filmweb_context))
         link_tokens = set(normalized_link.split())
         context_tokens = set(_normalize_catalog_text(context).split())
         years = {int(value[:4]) for value in re.findall(r"\b(?:19|20)\d{2}r?\b", context, re.IGNORECASE)}

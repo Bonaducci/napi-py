@@ -176,6 +176,21 @@ class NapiprojektBrowserCatalog:
                 os.path.basename(movie_path),
                 filmweb_link_url,
             )
+        elif isinstance(selected_catalog_title, str):
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Napiprojekt result has no linked Filmweb page",
+                os.path.basename(movie_path),
+            )
+        if not any(
+            isinstance(value, str) and value
+            for value in (selected_catalog_url, selected_catalog_title, filmweb_link_url)
+        ):
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Napiprojekt search did not select a catalog title or Filmweb link",
+                os.path.basename(movie_path),
+            )
         if filmweb_match and filmweb_match.filmweb_url:
             log.log(
                 PROGRESS_LEVEL,
@@ -192,7 +207,7 @@ class NapiprojektBrowserCatalog:
                 os.path.basename(movie_path),
                 filmweb_match.filmweb_id,
             )
-        elif filmweb_match and response.get("filmweb_id_match") is False:
+        elif filmweb_match and filmweb_match.filmweb_id is not None and response.get("filmweb_id_match") is False:
             log.warning(
                 "Napiprojekt result does not link to the Filmweb movie ID %s",
                 filmweb_match.filmweb_id,

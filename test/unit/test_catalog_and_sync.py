@@ -134,6 +134,19 @@ def test_parse_video_name_keeps_numeric_title_and_parses_following_release_year(
     assert is_episode is False
     assert (season, episode, year) == (None, None, 2019)
 
+    title, is_episode, season, episode, year = parse_video_name("1917.mkv")
+    assert title == "1917"
+    assert is_episode is False
+    assert (season, episode, year) == (None, None, None)
+
+
+def test_parse_video_name_extracts_leading_year_before_separated_title():
+    title, is_episode, season, episode, year = parse_video_name("1994 - Wes Cravens New Nightmare.mkv")
+
+    assert title == "Wes Cravens New Nightmare"
+    assert is_episode is False
+    assert (season, episode, year) == (None, None, 1994)
+
 
 def test_search_candidates_looks_up_episode_catalog_page(monkeypatch, caplog):
     import logging
@@ -171,6 +184,38 @@ def test_search_candidates_looks_up_episode_catalog_page(monkeypatch, caplog):
     assert candidates[0].downloads == 700
 
 
+def test_direct_catalog_search_logs_selected_filmweb_link(monkeypatch, caplog):
+    import logging
+    import napi.catalog as catalog
+
+    search_html = """
+    <div>
+      <a class="movieTitleCat" href="/napisy-8223-nowy-koszmar-wesa-cravena">
+        Nowy koszmar Wesa Cravena (Freddy's New Nightmare)
+      </a>
+      <a href="https://www.filmweb.pl/film/Nowy+koszmar+Wesa+Cravena-1994-8223">Filmweb</a>
+    </div>
+    """
+
+    def fake_download(_url, data=None):
+        return (search_html if data is not None else "").encode("utf-8")
+
+    monkeypatch.setattr(catalog, "_download", fake_download)
+    monkeypatch.setattr(
+        catalog,
+        "search_filmweb_match",
+        lambda *_args, **_kwargs: catalog.FilmwebMatch((), None, None),
+    )
+    caplog.set_level(logging.DEBUG, logger="napi.catalog")
+
+    assert catalog.search_candidates("1994 - Wes Cravens New Nightmare.mkv") == []
+    assert "Napiprojekt selected title: Nowy koszmar Wesa Cravena" in caplog.text
+    assert (
+        "Napiprojekt result Filmweb link: https://www.filmweb.pl/film/Nowy+koszmar+Wesa+Cravena-1994-8223"
+        in caplog.text
+    )
+
+
 def test_filmweb_titles_are_used_to_choose_among_catalog_results():
     search_html = """
     <div class="search-result">
@@ -191,6 +236,23 @@ def test_filmweb_titles_are_used_to_choose_among_catalog_results():
     )
 
     assert page_url.endswith("200-hong-men-yan")
+
+
+def test_catalog_search_uses_filmweb_link_year_when_filename_title_search_misses():
+    search_html = """
+    <div class="search-result">
+      <a class="movieTitleCat" href="/napisy-100-wes-cravens-new-nightmare">Wes Cravens New Nightmare</a>
+      <a href="https://www.filmweb.pl/film/Other+film-2012-111">Filmweb</a>
+    </div>
+    <div class="search-result">
+      <a class="movieTitleCat" href="/napisy-200-nowy-koszmar-wesa-cravena">Nowy koszmar Wesa Cravena (Freddy's New Nightmare)</a>
+      <a href="https://www.filmweb.pl/film/Nowy+koszmar+Wesa+Cravena-1994-8223">Filmweb</a>
+    </div>
+    """
+
+    page_url = catalog_page_from_search_html("1994 - Wes Cravens New Nightmare.mkv", search_html)
+
+    assert page_url.endswith("200-nowy-koszmar-wesa-cravena")
 
 
 def test_catalog_search_tries_filmweb_local_title_and_matches_filmweb_link(monkeypatch):
@@ -290,6 +352,48 @@ def test_filmweb_search_uses_parsed_year_and_movie_type(monkeypatch):
     assert "/film/White+Vengeance-2011-640023" in requests[1][0].full_url
 
 
+def test_filmweb_search_retries_filename_without_possessive_apostrophe(monkeypatch):
+    import napi.catalog as catalog
+
+    queries = []
+
+    def fake_search(query, entity_type):
+        queries.append((query, entity_type))
+        if query == "Freddys Dead The Final Nightmare 1991":
+            return "Nudist Colony of the Dead", "244394"
+        if query == "Freddy's Dead The Final Nightmare 1991":
+            return "Freddy's Dead: The Final Nightmare", "6856"
+        return None, None
+
+    monkeypatch.setattr(catalog, "_filmweb_search_hit", fake_search)
+    monkeypatch.setattr(
+        catalog,
+        "_filmweb_page_metadata",
+        lambda _title, _year, filmweb_id, _entity_type: (
+            (
+                "Freddy nie żyje: Koniec koszmaru",
+                "https://www.filmweb.pl/film/Freddy+nie+%C5%BCyje%3A+Koniec+koszmaru-1991-6856",
+                1991,
+            )
+            if filmweb_id == "6856"
+            else (
+                "Nudist Colony of the Dead",
+                "https://www.filmweb.pl/film/Nudist+Colony+of+the+Dead-1991-244394",
+                1991,
+            )
+        ),
+    )
+
+    match = catalog.search_filmweb_match("1991 - Freddys Dead The Final Nightmare.mkv")
+
+    assert match.filmweb_id == "6856"
+    assert match.filmweb_url == ("https://www.filmweb.pl/film/Freddy+nie+%C5%BCyje%3A+Koniec+koszmaru-1991-6856")
+    assert queries == [
+        ("Freddys Dead The Final Nightmare 1991", "film"),
+        ("Freddy's Dead The Final Nightmare 1991", "film"),
+    ]
+
+
 def test_filmweb_search_uses_series_type_for_episodes(monkeypatch):
     import napi.catalog as catalog
 
@@ -303,6 +407,18 @@ def test_filmweb_search_uses_series_type_for_episodes(monkeypatch):
 
     assert catalog.search_filmweb_titles("Boardwalk Empire S01E01.mkv") == ["Boardwalk Empire"]
     assert searches == [("Boardwalk Empire", "serial")]
+
+
+def test_filmweb_search_logs_when_no_title_matches(monkeypatch, caplog):
+    import logging
+    import napi.catalog as catalog
+
+    monkeypatch.setattr(catalog, "_filmweb_search_hit", lambda *_args: (None, None))
+    caplog.set_level(logging.DEBUG, logger="napi.catalog")
+
+    assert catalog.search_filmweb_match("Wes Cravens New Nightmare (1994).mkv") == catalog.FilmwebMatch((), None, None)
+    assert "Filmweb title search returned no match" in caplog.text
+    assert "Filmweb matched Napiprojekt search title: \n" not in caplog.text
 
 
 def test_filmweb_search_uses_parent_directory_year_and_title_alias(monkeypatch, tmp_path):
@@ -2056,8 +2172,9 @@ def test_asr_runner_records_failed_chunks_without_discarding_successes(tmp_path,
     assert result["failures"] == [{"offset": 300.0, "duration": 15.0, "error": "decoder failed"}]
 
 
-def test_stable_ts_refine_uses_word_timestamps_and_audio_frequency_filter(monkeypatch):
+def test_stable_ts_refine_uses_word_timestamps_and_audio_frequency_filter(monkeypatch, recwarn):
     from types import SimpleNamespace
+    import warnings
 
     import napi.asr_runner as runner
 
@@ -2070,6 +2187,7 @@ def test_stable_ts_refine_uses_word_timestamps_and_audio_frequency_filter(monkey
 
         def refine(self, audio, result, **kwargs):
             captured["refine"] = (audio, result, kwargs)
+            warnings.warn("Cannot clamp due to missing/no word-timestamps", UserWarning)
             return result
 
     monkeypatch.setattr(runner, "_load_worker", lambda *_args: (Model(), None, None))
@@ -2093,6 +2211,7 @@ def test_stable_ts_refine_uses_word_timestamps_and_audio_frequency_filter(monkey
     assert captured["transcribe"][1]["only_voice_freq"] is True
     assert captured["refine"][0] == "chunk.wav"
     assert captured["refine"][2] == {"verbose": None, "only_voice_freq": True}
+    assert not recwarn
 
 
 def test_extracted_tracks_omit_language_suffix_when_none_is_requested(tmp_path):
@@ -4920,6 +5039,65 @@ def test_browser_catalog_logs_automatically_selected_page(monkeypatch, caplog):
     assert jobs[0]["filmweb_titles"] == ["Podstępna gra", "White Vengeance"]
     assert jobs[0]["filmweb_id"] == "640023"
     assert jobs[0]["filmweb_url"] == "https://www.filmweb.pl/film/Podst%C4%99pna+gra-2011-640023"
+
+
+def test_browser_catalog_logs_when_no_title_or_filmweb_link_is_selected(monkeypatch, caplog):
+    import logging
+
+    import napi.browser_catalog as browser_catalog_module
+    from napi.catalog import FilmwebMatch
+    from napi.browser_catalog import NapiprojektBrowserCatalog
+
+    class FakeBridge:
+        def request(self, _job):
+            return {"status": "ok", "candidates": []}
+
+    catalog = NapiprojektBrowserCatalog()
+    catalog._bridge = FakeBridge()
+    monkeypatch.setattr(
+        browser_catalog_module,
+        "search_filmweb_match",
+        lambda *_args, **_kwargs: FilmwebMatch((), None, None),
+    )
+    caplog.set_level(logging.DEBUG, logger="napi.browser_catalog")
+
+    assert catalog.search_candidates("Wes Cravens New Nightmare (1994).mkv") == []
+    assert "Napiprojekt search did not select a catalog title or Filmweb link" in caplog.text
+
+
+def test_browser_catalog_does_not_compare_result_to_missing_filmweb_id(monkeypatch, caplog):
+    import logging
+
+    import napi.browser_catalog as browser_catalog_module
+    from napi.catalog import FilmwebMatch
+    from napi.browser_catalog import NapiprojektBrowserCatalog
+
+    filmweb_url = "https://www.filmweb.pl/film/Nowy+koszmar+Wesa+Cravena-1994-8223"
+
+    class FakeBridge:
+        def request(self, _job):
+            return {
+                "status": "ok",
+                "catalog_url": "https://www.napiprojekt.pl/napisy1,7,0-dla-now",
+                "catalog_title": "Nowy koszmar Wesa Cravena",
+                "catalog_title_matcher": "filmweb-link-v2",
+                "filmweb_id_match": False,
+                "filmweb_link_url": filmweb_url,
+                "candidates": [],
+            }
+
+    catalog = NapiprojektBrowserCatalog()
+    catalog._bridge = FakeBridge()
+    monkeypatch.setattr(
+        browser_catalog_module,
+        "search_filmweb_match",
+        lambda *_args, **_kwargs: FilmwebMatch((), None, None),
+    )
+    caplog.set_level(logging.DEBUG, logger="napi.browser_catalog")
+
+    assert catalog.search_candidates("Wes Cravens New Nightmare (1994).mkv") == []
+    assert "Napiprojekt result Filmweb link: {}".format(filmweb_url) in caplog.text
+    assert "does not link to the Filmweb movie ID None" not in caplog.text
 
 
 def test_browser_catalog_warns_when_extension_lacks_filmweb_selection(monkeypatch, caplog):
