@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from statistics import median
 from threading import Lock
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from napi.catalog import parse_video_name
 from napi.encoding import decode_subs
@@ -152,7 +152,7 @@ def _normalized_words(text: str) -> List[str]:
 
 
 def _is_english_text_reference(name: str) -> bool:
-    if name.startswith("whisperx:"):
+    if name.startswith(("asr:", "whisperx:")):
         return True
     if not name.startswith("embedded:") or "image subtitle start times" in name:
         return False
@@ -278,7 +278,6 @@ def _estimate_text_transform(reference: List[Cue], candidate: List[Cue]) -> Opti
         [word for word, _ in candidate_text],
         autojunk=False,
     )
-    anchors = []
     matched_cue_pairs = set()
     last_candidate_index = -1
     last_reference_index = -1
@@ -289,20 +288,61 @@ def _estimate_text_transform(reference: List[Cue], candidate: List[Cue]) -> Opti
             candidate_index = candidate_text[block.b + match_offset][1]
             reference_index = reference_text[block.a + match_offset][1]
             if candidate_index > last_candidate_index and reference_index > last_reference_index:
-                anchors.append((candidate[candidate_index].start, reference[reference_index].start))
                 matched_cue_pairs.add((candidate_index, reference_index))
                 last_candidate_index = candidate_index
                 last_reference_index = reference_index
 
-    if len(anchors) >= 3:
-        candidate_mean = sum(pair[0] for pair in anchors) / len(anchors)
-        reference_mean = sum(pair[1] for pair in anchors) / len(anchors)
-        variance = sum((pair[0] - candidate_mean) ** 2 for pair in anchors)
-        if variance:
-            scale = sum((pair[0] - candidate_mean) * (pair[1] - reference_mean) for pair in anchors) / variance
-            if MIN_SYNC_SCALE <= scale <= MAX_SYNC_SCALE:
-                offset = reference_mean - scale * candidate_mean
-                return scale, offset, len(matched_cue_pairs)
+    anchors = [
+        (candidate[candidate_index].start, reference[reference_index].start)
+        for candidate_index, reference_index in matched_cue_pairs
+    ]
+    minimum_consensus = max(3, len(matched_cue_pairs) // 7)
+    best = None
+    for scale_step in range(201):
+        scale = MIN_SYNC_SCALE + scale_step * 0.0005
+        offsets = sorted(reference_time - scale * candidate_time for candidate_time, reference_time in anchors)
+        left = 0
+        window = (0, float("inf"), 0, 0)
+        for right, offset in enumerate(offsets):
+            while offset - offsets[left] > START_MATCH_TOLERANCE_SECONDS * 2:
+                left += 1
+            count = right - left + 1
+            spread = offset - offsets[left]
+            if count > window[0] or (count == window[0] and spread < window[1]):
+                window = (count, spread, left, right)
+
+        if window[0] < minimum_consensus:
+            continue
+        offset = median(offsets[window[2] : window[3] + 1])
+        inliers = [
+            (candidate_time, reference_time)
+            for candidate_time, reference_time in anchors
+            if abs(reference_time - (scale * candidate_time + offset)) <= START_MATCH_TOLERANCE_SECONDS
+        ]
+        errors = [abs(reference_time - (scale * candidate_time + offset)) for candidate_time, reference_time in inliers]
+        score = (len(inliers), -median(errors), -abs(scale - 1.0))
+        if best is None or score > best[0]:
+            best = (score, scale, offset, inliers)
+
+    if best is not None:
+        _, scale, offset, inliers = best
+        for _ in range(4):
+            fitted = _fit_transform(inliers)
+            if fitted is None:
+                return None
+            scale, offset = fitted
+            refined = [
+                (candidate_time, reference_time)
+                for candidate_time, reference_time in anchors
+                if abs(reference_time - (scale * candidate_time + offset)) <= START_MATCH_TOLERANCE_SECONDS
+            ]
+            if len(refined) < minimum_consensus:
+                return None
+            if refined == inliers:
+                inliers = refined
+                break
+            inliers = refined
+        return scale, offset, len(matched_cue_pairs)
 
     return None
 
@@ -358,6 +398,27 @@ def _estimate_text_cue_matches(reference: List[Cue], candidate: List[Cue]) -> Li
             monotonic_matches.append((candidate_index, reference_index))
             last_reference_index = reference_index
     return monotonic_matches
+
+
+def _has_distributed_asr_alignment(reference: List[Cue], candidate: List[Cue], scale: float, offset: float) -> bool:
+    matched_pairs = _estimate_text_cue_matches(reference, candidate)
+    aligned = [
+        (candidate[candidate_index].start, reference[reference_index].start)
+        for candidate_index, reference_index in matched_pairs
+        if abs(reference[reference_index].start - (scale * candidate[candidate_index].start + offset))
+        <= START_MATCH_TOLERANCE_SECONDS
+    ]
+    if len(aligned) < 12:
+        return False
+    reference_span = max(reference_time for _, reference_time in aligned) - min(
+        reference_time for _, reference_time in aligned
+    )
+    candidate_span = max(candidate_time for candidate_time, _ in aligned) - min(
+        candidate_time for candidate_time, _ in aligned
+    )
+    subtitle_span = max(reference[-1].start, candidate[-1].start) - min(reference[0].start, candidate[0].start)
+    minimum_span = min(600.0, max(120.0, subtitle_span * 0.25))
+    return reference_span >= minimum_span and candidate_span >= minimum_span
 
 
 def _correct_candidate_starts_from_reference(
@@ -1000,13 +1061,14 @@ def _extract_text_subtitles(
     return subtitles, errors
 
 
-def _save_extracted_subtitle(
+def save_extracted_subtitle(
     movie_path: str,
     text: str,
     subdir: bool,
     track_number: int,
     suffix_prefix: Optional[str] = "eng",
-) -> None:
+    overwrite: bool = False,
+) -> bool:
     if suffix_prefix is None:
         suffix = None if track_number == 1 else str(track_number)
     else:
@@ -1021,6 +1083,12 @@ def _save_extracted_subtitle(
             subtitle_file.write(normalize_ocr_subtitle_markup(text))
     except FileExistsError:
         try:
+            if overwrite:
+                normalized_text = normalize_ocr_subtitle_markup(text)
+                with open(target_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
+                    subtitle_file.write(normalized_text)
+                log.log(PROGRESS_LEVEL, "%sUpdated extracted English subtitle to %s", prefix, target_path)
+                return bool(normalized_text.strip())
             with open(target_path, "r", encoding="utf-8-sig") as subtitle_file:
                 existing_text = subtitle_file.read()
             normalized_text = normalize_ocr_subtitle_markup(existing_text)
@@ -1032,10 +1100,14 @@ def _save_extracted_subtitle(
                 log.warning("%sNot overwriting existing extracted English subtitle %s", prefix, target_path)
         except OSError as error:
             log.warning("%sCould not clean existing extracted subtitle %s: %s", prefix, target_path, error)
+            return False
+        return bool(normalized_text.strip())
     except OSError as error:
         log.warning("%sCould not save extracted English subtitle %s: %s", prefix, target_path, error)
+        return False
     else:
         log.log(PROGRESS_LEVEL, "%sSaved extracted English subtitle to %s", prefix, target_path)
+        return bool(text.strip())
 
 
 def _read_embedded(
@@ -1043,6 +1115,7 @@ def _read_embedded(
     save_extracted: bool = False,
     subdir: bool = False,
     extracted_suffix: Optional[str] = "eng",
+    extraction_results: Optional[List[bool]] = None,
 ) -> List[Tuple[str, str]]:
     prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
@@ -1144,13 +1217,24 @@ def _read_embedded(
             subtitles.append((str(description), text))
             if save_extracted and _is_english_track(stream) is not False:
                 english_candidate_number += 1
-                _save_extracted_subtitle(
-                    movie_path,
-                    text,
-                    subdir,
-                    english_candidate_number,
-                    suffix_prefix=extracted_suffix,
-                )
+                if extraction_results is not None:
+                    extraction_results.append(
+                        save_extracted_subtitle(
+                            movie_path,
+                            text,
+                            subdir,
+                            english_candidate_number,
+                            suffix_prefix=extracted_suffix,
+                        )
+                    )
+                else:
+                    save_extracted_subtitle(
+                        movie_path,
+                        text,
+                        subdir,
+                        english_candidate_number,
+                        suffix_prefix=extracted_suffix,
+                    )
     if save_extracted and english_candidate_number == 0:
         log.warning("%sNo embedded English or language-unknown text subtitle tracks were found", prefix)
     return subtitles
@@ -1161,6 +1245,7 @@ def read_reference_subtitles(
     save_extracted: bool = False,
     subdir: bool = False,
     extracted_suffix: Optional[str] = "eng",
+    extraction_results: Optional[List[bool]] = None,
 ) -> List[Tuple[str, str]]:
     with _media_extraction_lock:
         embedded = [
@@ -1170,36 +1255,42 @@ def read_reference_subtitles(
                 save_extracted=save_extracted,
                 subdir=subdir,
                 extracted_suffix=extracted_suffix,
+                extraction_results=extraction_results,
             )
         ]
     return embedded + _read_sidecar(movie_path)
 
 
-def extract_embedded_subtitles(movie_path: str, subdir: bool = False, suffix: Optional[str] = None) -> None:
+def extract_embedded_subtitles(movie_path: str, subdir: bool = False, suffix: Optional[str] = None) -> bool:
+    extraction_results: List[bool] = []
     references = read_reference_subtitles(
         movie_path,
         save_extracted=True,
         subdir=subdir,
         extracted_suffix=suffix,
+        extraction_results=extraction_results,
     )
     if not any("image subtitle start times" in name for name, _ in references):
-        return
+        return any(extraction_results)
 
     extracted_tracks = extract_ocr_tracks(movie_path)
     if extracted_tracks is None:
-        return
+        return any(extraction_results)
     try:
         ocr_references = read_ocr_references(movie_path, extracted_tracks=extracted_tracks)
         for track_number, (_, text) in enumerate(ocr_references, 1):
-            _save_extracted_subtitle(
-                movie_path,
-                text,
-                subdir,
-                track_number,
-                suffix_prefix="ocr" if suffix is None else "{}.ocr".format(suffix),
+            extraction_results.append(
+                save_extracted_subtitle(
+                    movie_path,
+                    text,
+                    subdir,
+                    track_number,
+                    suffix_prefix="ocr" if suffix is None else "{}.ocr".format(suffix),
+                )
             )
     finally:
         extracted_tracks.cleanup()
+    return any(extraction_results)
 
 
 def append_signature(subtitle_path: str, signature: str) -> bool:
@@ -1227,6 +1318,7 @@ def synchronize_subtitle_file(
     language: str = "pol",
     ocr_concurrency: int = 1,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
+    on_english_text_mismatch: Optional[Callable[[int], None]] = None,
 ) -> Optional[bool]:
     prefix = _video_log_prefix(movie_path)
     if language not in ("pol", "eng"):
@@ -1269,6 +1361,7 @@ def synchronize_subtitle_file(
             log.warning("%sCould not translate subtitle text for WhisperX content verification", prefix)
             return None
         content_matches = False
+        partial_match_count = 0
         for _, reference in transcript_references:
             transform = _estimate_text_transform(reference, translated_candidate)
             reference_size = min(len(reference), len(translated_candidate))
@@ -1276,7 +1369,16 @@ def synchronize_subtitle_file(
             if transform is not None and transform[2] >= required_matches:
                 content_matches = True
                 break
+            if transform is not None:
+                partial_match_count = max(partial_match_count, transform[2])
+            else:
+                partial_match_count = max(
+                    partial_match_count,
+                    len(_estimate_text_cue_matches(reference, translated_candidate)),
+                )
         if not content_matches:
+            if on_english_text_mismatch is not None:
+                on_english_text_mismatch(partial_match_count)
             reference_names = ", ".join(name for name, _ in transcript_references)
             log.warning("%sSubtitle text did not match English reference %s", prefix, reference_names)
             return None
@@ -1307,6 +1409,26 @@ def synchronize_subtitle_file(
                 else _estimate_transform(reference, working_candidate)
             )
             if transform is not None:
+                if (
+                    name.startswith(("asr:", "whisperx:"))
+                    and (abs(transform[0] - 1.0) > 0.01 or abs(transform[1]) > 120.0)
+                    and not _has_distributed_asr_alignment(
+                        reference,
+                        alignment_candidate,
+                        transform[0],
+                        transform[1],
+                    )
+                ):
+                    log.warning(
+                        "%sRejecting suspicious %s timing correction "
+                        "(scale %.5f, offset %.2f seconds, %d text matches)",
+                        prefix,
+                        name,
+                        transform[0],
+                        transform[1],
+                        transform[2],
+                    )
+                    continue
                 reference_size = min(len(reference), len(alignment_candidate))
                 required_fraction = 0.05 if is_ocr_reference else 0.08 if is_transcript_reference else 0.1
                 required_matches = min(reference_size, max(3, int(reference_size * required_fraction)))

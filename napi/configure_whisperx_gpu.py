@@ -1,4 +1,4 @@
-"""Install CUDA-enabled PyTorch when WhisperX can use an NVIDIA GPU."""
+"""Install CUDA-enabled PyTorch when an ASR backend can use an NVIDIA GPU."""
 
 import importlib.util
 import shutil
@@ -62,7 +62,7 @@ def _install_cuda_torch() -> None:
 def main() -> None:
     gpus = _nvidia_gpus()
     if not gpus:
-        print("No NVIDIA GPU detected; WhisperX will use CPU.")
+        print("No NVIDIA GPU detected; ASR will use CPU.")
         return
 
     device = _cuda_device()
@@ -70,8 +70,8 @@ def main() -> None:
         _install_cuda_torch()
         device = _cuda_device()
     if not device:
-        raise RuntimeError("CUDA PyTorch was installed, but WhisperX cannot access an NVIDIA GPU")
-    print("WhisperX CUDA is ready on {}.".format(device))
+        raise RuntimeError("CUDA PyTorch was installed, but ASR cannot access an NVIDIA GPU")
+    print("ASR CUDA is ready on {}.".format(device))
 
 
 if __name__ == "__main__":

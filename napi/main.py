@@ -16,6 +16,18 @@ from typing import Dict, List, Optional, Set, Tuple
 from urllib.error import URLError
 
 from napi import NapiPy
+from napi.asr_support import (
+    ASR_DEFAULT_ENGINE,
+    ASR_DEFAULT_MODEL,
+    ASR_ENGINES,
+    ASR_MODELS,
+    ASR_SAMPLING_PHASES,
+    asr_reference_name,
+    asr_subtitle_suffix,
+    cached_asr_reference,
+    merge_transcripts,
+    transcribe_english_reference,
+)
 from napi.browser_catalog import NapiprojektBrowserCatalog
 from napi.catalog import (
     CatalogError,
@@ -47,9 +59,9 @@ from napi.subtitle_sync import (
     read_ocr_references,
     read_reference_subtitles,
     parse_subtitles,
+    save_extracted_subtitle,
     synchronize_subtitle_file,
 )
-from napi.whisperx_support import transcribe_english_reference
 
 EXIT_CODE_OK = 0
 EXIT_CODE_WRONG_ARGS = 1
@@ -168,7 +180,39 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save-extracted",
         action="store_true",
-        help="Save embedded English or language-unknown text subtitle candidates as .eng.srt files",
+        help="Save embedded English/unknown tracks and model-tagged ASR transcripts as .srt files",
+    )
+    parser.add_argument(
+        "--save-asr-audio",
+        action="store_true",
+        help="Force ASR sampling and save each exact 16 kHz mono clip next to its video",
+    )
+    parser.add_argument(
+        "--asr",
+        "--asr-engine",
+        dest="asr_engine",
+        choices=ASR_ENGINES,
+        default=ASR_DEFAULT_ENGINE,
+        help="Speech recognition backend (default: {})".format(ASR_DEFAULT_ENGINE),
+    )
+    parser.add_argument(
+        "--asr-model",
+        choices=ASR_MODELS,
+        default=ASR_DEFAULT_MODEL,
+        help="Speech recognition model (default: {})".format(ASR_DEFAULT_MODEL),
+    )
+    parser.add_argument(
+        "--asr-samples",
+        type=_parse_asr_samples,
+        default=None,
+        metavar="PERCENT",
+        help="Sample this percentage of the audio (1-100), prioritizing subtitle times; default is adaptive",
+    )
+    parser.add_argument(
+        "--whisperx-model",
+        choices=ASR_MODELS,
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--extract",
@@ -223,11 +267,40 @@ def _parse_args() -> argparse.Namespace:
         help="Save the downloaded subtitle without adjusting its timestamps",
     )
     parser.add_argument(
+        "--alass",
+        type=_parse_alass_option,
+        default=True,
+        metavar="{0,1}",
+        help="Run alass after synchronization (default: 1; use 0 to disable)",
+    )
+    parser.add_argument(
         "--update",
         action="store_true",
         help="Retry .processing.srt and .unverified.srt files, download missing subtitles, and skip normal .srt files",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.whisperx_model is not None:
+        args.asr_engine = "whisperx"
+        args.asr_model = args.whisperx_model
+    return args
+
+
+def _parse_asr_samples(value: str) -> int:
+    try:
+        percentage = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("ASR sample percentage must be an integer from 1 to 100") from error
+    if not 1 <= percentage <= 100:
+        raise argparse.ArgumentTypeError("ASR sample percentage must be from 1 to 100")
+    return percentage
+
+
+def _parse_alass_option(value: str) -> bool:
+    if value == "1":
+        return True
+    if value == "0":
+        return False
+    raise argparse.ArgumentTypeError("Alass option must be 1 (enabled) or 0 (disabled)")
 
 
 def _collect_video_files(folder_path: str) -> List[str]:
@@ -243,21 +316,24 @@ def _collect_video_files(folder_path: str) -> List[str]:
 def _validate_extracted_subtitle_target(movie_path: str, args: argparse.Namespace) -> None:
     if not getattr(args, "save_extracted", False):
         return
-    extracted_path = path.normcase(
-        path.abspath(get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix="eng"))
-    )
-    extracted_root = path.splitext(extracted_path)[0]
+    extracted_paths = [
+        path.normcase(path.abspath(get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix=suffix)))
+        for suffix in ("eng",)
+        + tuple(asr_subtitle_suffix(engine, model) for engine in ASR_ENGINES for model in ASR_MODELS)
+    ]
     output_path = path.normcase(
         path.abspath(args.target or get_target_path_for_subtitle(movie_path, subdir=args.subdir, suffix=args.suffix))
     )
     output_root, output_extension = path.splitext(output_path)
-    numbered_extracted_path = (
-        output_extension == ".srt"
-        and output_root.startswith(extracted_root + ".")
-        and output_root[len(extracted_root) + 1 :].isdigit()
-    )
-    if extracted_path == output_path or numbered_extracted_path:
-        raise ValueError("The downloaded subtitle output would overwrite the extracted .eng.srt file")
+    for extracted_path in extracted_paths:
+        extracted_root = path.splitext(extracted_path)[0]
+        numbered_extracted_path = (
+            output_extension == ".srt"
+            and output_root.startswith(extracted_root + ".")
+            and output_root[len(extracted_root) + 1 :].isdigit()
+        )
+        if extracted_path == output_path or numbered_extracted_path:
+            raise ValueError("The downloaded subtitle output would overwrite the extracted subtitle file")
 
 
 def _subtitle_path_with_status(subtitle_path: str, status: str) -> str:
@@ -402,29 +478,37 @@ def _try_alternative_catalog_subtitles(
     year: Optional[int],
     browser_catalog: Optional[NapiprojektBrowserCatalog],
     from_enc: Optional[str],
+    save_extracted: bool = False,
+    subdir: bool = False,
+    asr_engine: str = ASR_DEFAULT_ENGINE,
+    asr_model: str = ASR_DEFAULT_MODEL,
+    save_asr_audio: bool = False,
+    asr_samples: Optional[int] = None,
+    refine_asr: bool = False,
 ) -> bool:
     log = logging.getLogger()
     candidates = _search_catalog_candidates(movie_path, catalog_url, year, browser_catalog)
     if not candidates:
-        log.warning("%sNo alternate catalog subtitles were found", path.basename(movie_path))
+        log.warning("%s | No alternate catalog subtitles were found", path.basename(movie_path))
         return False
 
     try:
         video_duration = get_video_duration(movie_path)
     except CatalogError as error:
-        log.warning("%sCould not compare alternate subtitle runtimes: %s", path.basename(movie_path), error)
+        log.warning("%s | Could not compare alternate subtitle runtimes: %s", path.basename(movie_path), error)
         return False
     ranked_candidates = rank_candidates_by_duration(candidates, video_duration)
     if not ranked_candidates:
         log.warning(
-            "%sCatalog returned %s candidates, but none included a known runtime",
+            "%s | Catalog returned %s candidates, but none included a known runtime",
             path.basename(movie_path),
             len(candidates),
         )
         return False
     if not any(is_duration_similar(candidate, video_duration) for candidate in candidates):
         log.warning(
-            "%sNo alternate catalog candidates matched its %s-second runtime; trying candidates from closest to farthest",
+            "%s | No alternate catalog candidates matched its %s-second runtime; "
+            "trying candidates from closest to farthest",
             path.basename(movie_path),
             video_duration,
         )
@@ -435,7 +519,7 @@ def _try_alternative_catalog_subtitles(
     for candidate in ranked_candidates:
         log.log(
             PROGRESS_LEVEL,
-            "%sTrying alternate catalog subtitle %s (%s downloads, %s seconds)",
+            "%s | Trying alternate catalog subtitle %s (%s downloads, %s seconds)",
             path.basename(movie_path),
             candidate.movie_hash,
             candidate.downloads if candidate.downloads is not None else "unknown",
@@ -451,32 +535,39 @@ def _try_alternative_catalog_subtitles(
                 alternate_subtitles = subtitle_file.read()
             if alternate_subtitles == current_subtitles:
                 log.debug(
-                    "%sAlternate candidate %s duplicates the current subtitle",
+                    "%s | Alternate candidate %s duplicates the current subtitle",
                     path.basename(movie_path),
                     candidate.movie_hash,
                 )
                 continue
-            alignment = synchronize_subtitle_file(
+            alignment = _synchronize_subtitle_with_asr(
                 candidate_file,
                 references,
-                movie_path=movie_path,
-                language=language,
+                movie_path,
+                language,
                 ocr_concurrency=ocr_concurrency,
                 ocr_references=ocr_references,
+                save_extracted=save_extracted,
+                subdir=subdir,
+                asr_engine=asr_engine,
+                asr_model=asr_model,
+                save_asr_audio=save_asr_audio,
+                asr_samples=asr_samples,
+                refine_asr=refine_asr,
             )
             if alignment is None:
                 continue
             napi_client.move_subs(candidate_file, subtitle_path)
             log.log(
                 PROGRESS_LEVEL,
-                "%sUsing alternate catalog subtitle %s after successful alignment",
+                "%s | Using alternate catalog subtitle %s after successful alignment",
                 path.basename(movie_path),
                 candidate.movie_hash,
             )
             return True
         except (CatalogError, OSError, subprocess.SubprocessError, URLError, ValueError) as error:
             log.warning(
-                "%sCould not use alternate catalog subtitle %s: %s",
+                "%s | Could not use alternate catalog subtitle %s: %s",
                 path.basename(movie_path),
                 candidate.movie_hash,
                 error,
@@ -484,7 +575,10 @@ def _try_alternative_catalog_subtitles(
         finally:
             if candidate_file is not None and os.path.exists(candidate_file):
                 os.remove(candidate_file)
-    log.warning("%sNo alternate catalog subtitle aligned; keeping the initial download", path.basename(movie_path))
+    log.warning(
+        "%s | No alternate catalog subtitle aligned; keeping the initial download",
+        path.basename(movie_path),
+    )
     return False
 
 
@@ -504,6 +598,11 @@ def main(
     ocr_concurrency: int = 1,
     defer_sync: bool = False,
     year: Optional[int] = None,
+    asr_engine: str = ASR_DEFAULT_ENGINE,
+    asr_model: str = ASR_DEFAULT_MODEL,
+    save_asr_audio: bool = False,
+    asr_samples: Optional[int] = None,
+    refine_asr: bool = False,
 ) -> None:
     log = logging.getLogger()
     if lang not in ("pol", "eng"):
@@ -522,7 +621,7 @@ def main(
             details = _video_details(movie_path)
             if src is None:
                 movie_hash = use_hash or napi_client.calc_hash(movie_path)
-                log.info(
+                logging.getLogger().info(
                     "Downloading subs for %s (hash: %s)\n%s",
                     path.basename(movie_path),
                     movie_hash,
@@ -534,7 +633,12 @@ def main(
 
             if sync_subtitles:
                 reference_executor = ThreadPoolExecutor(max_workers=1)
-                reference_future = reference_executor.submit(_read_sync_references, movie_path)
+                reference_future = reference_executor.submit(
+                    _read_sync_references,
+                    movie_path,
+                    False,
+                    False,
+                )
 
             if src is None:
                 src_enc, tgt_src, tmp_file = napi_client.download_subs(movie_hash, use_enc=from_enc, lang=lang)
@@ -578,16 +682,18 @@ def main(
                 if sync_subtitles:
                     references = reference_future.result() if reference_future is not None else []
                     references = _exclude_current_subtitle_reference(references, subtitles_path)
-                    if references:
-                        synchronize_subtitle_file(
-                            tmp_file,
-                            references,
-                            movie_path=movie_path,
-                            language=lang,
-                            ocr_concurrency=ocr_concurrency,
-                        )
-                    else:
-                        log.log(PROGRESS_LEVEL, "No original subtitle tracks found; skipping timestamp synchronization")
+                    _synchronize_subtitle_with_asr(
+                        tmp_file,
+                        references,
+                        movie_path,
+                        lang,
+                        ocr_concurrency=ocr_concurrency,
+                        asr_engine=asr_engine,
+                        asr_model=asr_model,
+                        save_asr_audio=save_asr_audio,
+                        asr_samples=asr_samples,
+                        refine_asr=refine_asr,
+                    )
                 elif not defer_sync:
                     log.log(PROGRESS_LEVEL, "Skipping timestamp synchronization (--no-sync)")
                 if signature is not None and append_signature(tmp_file, signature):
@@ -626,7 +732,47 @@ def _is_english_reference(name: str) -> bool:
     return "english" in words or "eng" in words or "en" in words
 
 
-def _read_sync_references(movie_path: str, save_extracted: bool = False, subdir: bool = False) -> List[Tuple[str, str]]:
+def _generate_asr_transcript(
+    movie_path: str,
+    engine: str,
+    model: str,
+    phase: str,
+    subtitle_hints: Optional[List[Tuple[float, int]]] = None,
+    save_asr_audio: bool = False,
+    sample_percentage: int = 100,
+    refine_asr: bool = False,
+) -> Optional[str]:
+    transcript = transcribe_english_reference(
+        movie_path,
+        engine=engine,
+        model=model,
+        phase=phase,
+        subtitle_hints=subtitle_hints,
+        save_audio=save_asr_audio,
+        sample_percentage=sample_percentage,
+        refine_asr=refine_asr,
+    )
+    if not transcript or not parse_subtitles(transcript):
+        return None
+    return transcript
+
+
+def _save_asr_transcript(movie_path: str, transcript: str, engine: str, model: str, subdir: bool) -> None:
+    save_extracted_subtitle(
+        movie_path,
+        transcript,
+        subdir,
+        1,
+        suffix_prefix=asr_subtitle_suffix(engine, model),
+        overwrite=True,
+    )
+
+
+def _read_sync_references(
+    movie_path: str,
+    save_extracted: bool = False,
+    subdir: bool = False,
+) -> List[Tuple[str, str]]:
     if save_extracted:
         references = read_reference_subtitles(movie_path, True, subdir)
     else:
@@ -636,66 +782,243 @@ def _read_sync_references(movie_path: str, save_extracted: bool = False, subdir:
     ]
     if english_references:
         logging.getLogger().info("Using embedded English subtitle reference: %s", ", ".join(english_references))
-        return references
-
-    transcript = transcribe_english_reference(movie_path)
-    if transcript and parse_subtitles(transcript):
-        log = logging.getLogger()
-        log.info("Using WhisperX-generated English transcript as a subtitle reference")
-        return references + [("whisperx: English transcript", transcript)]
     return references
 
 
-def _try_alass_alignment(movie_path: str, subtitle_path: str, references: List[Tuple[str, str]]) -> bool:
-    transcript = next(
-        (
-            text
-            for name, text in references
-            if (name.startswith("whisperx:") or (_is_english_reference(name) and name.startswith("embedded:")))
-            and parse_subtitles(text)
-        ),
-        None,
+def _subtitle_hint_cues(subtitle_path: str) -> List[Tuple[float, int]]:
+    try:
+        with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+            subtitle_text = subtitle_file.read()
+    except OSError as error:
+        logging.getLogger().warning("Could not use subtitle timestamps as ASR sampling hints: %s", error)
+        return []
+    return [(cue.start, len(cue.text.split())) for cue in parse_subtitles(subtitle_text)]
+
+
+def _synchronize_subtitle_with_asr(
+    subtitle_path: str,
+    references: List[Tuple[str, str]],
+    movie_path: str,
+    language: str,
+    ocr_concurrency: int = 1,
+    ocr_references: Optional[List[Tuple[str, str]]] = None,
+    save_extracted: bool = False,
+    subdir: bool = False,
+    asr_engine: str = ASR_DEFAULT_ENGINE,
+    asr_model: str = ASR_DEFAULT_MODEL,
+    save_asr_audio: bool = False,
+    asr_samples: Optional[int] = None,
+    refine_asr: bool = False,
+) -> Optional[bool]:
+    log = logging.getLogger()
+    partial_match_counts: List[int] = []
+    asr_name = asr_reference_name(asr_engine, asr_model)
+    cached_transcript = cached_asr_reference(movie_path, asr_engine, asr_model, refine_asr)
+    asr_index = next((index for index, (name, _) in enumerate(references) if name == asr_name), None)
+    if cached_transcript:
+        if asr_index is None:
+            references.append((asr_name, cached_transcript))
+            asr_index = len(references) - 1
+        else:
+            references[asr_index] = (
+                asr_name,
+                merge_transcripts(references[asr_index][1], cached_transcript),
+            )
+
+    def synchronize() -> Optional[bool]:
+        partial_match_counts.clear()
+        return synchronize_subtitle_file(
+            subtitle_path,
+            references,
+            movie_path=movie_path,
+            language=language,
+            ocr_concurrency=ocr_concurrency,
+            ocr_references=ocr_references,
+            on_english_text_mismatch=partial_match_counts.append,
+        )
+
+    alignment = synchronize()
+    english_subtitle_available = any(
+        name.startswith("embedded:") and _is_english_reference(name) for name, _ in references
     )
-    if transcript is None:
-        return False
-    executable = next(
+    if alignment is not None and not (save_extracted or save_asr_audio or refine_asr) and asr_samples is None:
+        return alignment
+    if english_subtitle_available and not (save_extracted or save_asr_audio or refine_asr) and asr_samples is None:
+        return alignment
+
+    subtitle_hints = _subtitle_hint_cues(subtitle_path)
+    if (
+        not subtitle_hints
+        and alignment is None
+        and not (save_extracted or save_asr_audio or refine_asr)
+        and asr_samples is None
+    ):
+        return alignment
+    phases = list(ASR_SAMPLING_PHASES if subtitle_hints else ASR_SAMPLING_PHASES[1:])
+    if subtitle_hints and asr_samples is None:
+        phases[0] = "hint-all"
+    if asr_samples is not None:
+        phases *= 2
+    accumulated = references[asr_index][1] if asr_index is not None else ""
+    if alignment is not None and (save_extracted or save_asr_audio or refine_asr) and asr_samples is None:
+        phases = phases[:1]
+    verified_alignment = alignment
+
+    for phase in phases:
+        transcript = _generate_asr_transcript(
+            movie_path,
+            asr_engine,
+            asr_model,
+            phase,
+            subtitle_hints,
+            save_asr_audio=save_asr_audio,
+            sample_percentage=100 if asr_samples is None else asr_samples,
+            refine_asr=refine_asr,
+        )
+        if not transcript:
+            continue
+        accumulated = merge_transcripts(accumulated, transcript)
+        reference = (asr_reference_name(asr_engine, asr_model), accumulated)
+        if asr_index is None:
+            references.append(reference)
+            asr_index = len(references) - 1
+        else:
+            references[asr_index] = reference
+        if save_extracted:
+            _save_asr_transcript(movie_path, accumulated, asr_engine, asr_model, subdir)
+        if verified_alignment is not None and asr_samples is not None:
+            continue
+        log.info(
+            "%s | Trying %s/%s English reference after the %s audio sample",
+            path.basename(movie_path),
+            asr_engine,
+            asr_model,
+            phase,
+        )
+        alignment = synchronize()
+        if alignment is not None:
+            verified_alignment = alignment
+            if asr_samples is None:
+                return alignment
+    return verified_alignment
+
+
+def _find_alass_executable() -> Optional[str]:
+    project_root = path.dirname(path.dirname(path.abspath(__file__)))
+    tool_names = ("alass-cli.exe", "alass.exe", "alass.bat", "alass-cli", "alass")
+    local_candidates = (path.join(project_root, "tools", "alass", name) for name in tool_names)
+    for candidate in local_candidates:
+        if path.isfile(candidate):
+            return candidate
+    return next(
         (tool for name in ("alass-cli", "alass", "alass.bat") if (tool := find_executable(name)) is not None),
         None,
     )
+
+
+def _try_alass_alignment(
+    movie_path: str,
+    subtitle_path: str,
+    references: List[Tuple[str, str]],
+    content_verified: bool = False,
+) -> bool:
+    reference = next(
+        ((name, text) for name, text in references if name.startswith(("asr:", "whisperx:")) and parse_subtitles(text)),
+        None,
+    )
+    if reference is None:
+        reference = next(
+            (
+                (name, text)
+                for name, text in references
+                if name.startswith("embedded:") and _is_english_reference(name) and parse_subtitles(text)
+            ),
+            None,
+        )
+    if reference is None:
+        logging.getLogger().warning("No usable ASR or embedded English reference is available for alass")
+        return False
+    reference_name, transcript = reference
+    executable = _find_alass_executable()
     if executable is None:
-        logging.getLogger().warning("alass is unavailable; leaving the subtitle unverified")
+        logging.getLogger().warning("alass is unavailable; install it on PATH or place its executable in tools\\alass")
+        return False
+
+    with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+        original_cues = parse_subtitles(subtitle_file.read())
+    if not original_cues:
+        logging.getLogger().warning("Downloaded subtitle has no recognizable cues for alass")
         return False
 
     command = [executable]
     if os.name == "nt" and executable.casefold().endswith((".bat", ".cmd")):
         command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", executable]
-    with tempfile.TemporaryDirectory(prefix="napi-alass-") as temporary_directory:
-        reference_path = path.join(temporary_directory, "reference.srt")
-        output_path = path.join(temporary_directory, "aligned.srt")
-        try:
-            with open(reference_path, "w", encoding="utf-8-sig", newline="\n") as reference_file:
-                reference_file.write(transcript)
-            subprocess.run(
-                command + [reference_path, subtitle_path, output_path],
-                check=True,
-                capture_output=True,
-                text=True,
+    temporary_paths = []
+    try:
+        destination_directory = path.dirname(path.abspath(subtitle_path))
+        reference_fd, reference_path = tempfile.mkstemp(
+            prefix=".napi-alass-reference-",
+            suffix=".srt",
+            dir=destination_directory,
+        )
+        temporary_paths.append(reference_path)
+        os.close(reference_fd)
+        output_fd, output_path = tempfile.mkstemp(
+            prefix=".napi-alass-output-",
+            suffix=".srt",
+            dir=destination_directory,
+        )
+        temporary_paths.append(output_path)
+        os.close(output_fd)
+        os.unlink(output_path)
+        with open(reference_path, "w", encoding="utf-8-sig", newline="\n") as reference_file:
+            reference_file.write(transcript)
+        subprocess.run(
+            command + [reference_path, subtitle_path, output_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        with open(output_path, "r", encoding="utf-8-sig") as aligned_file:
+            aligned_subtitle = aligned_file.read()
+        aligned_cues = parse_subtitles(aligned_subtitle)
+        if not aligned_cues:
+            raise ValueError("alass did not produce a recognizable SRT")
+        with open(output_path, "w", encoding="utf-8-sig", newline="\n") as aligned_file:
+            aligned_file.write(aligned_subtitle)
+        timings_changed = len(original_cues) != len(aligned_cues) or any(
+            (original.start, original.end) != (aligned.start, aligned.end)
+            for original, aligned in zip(original_cues, aligned_cues)
+        )
+        if not timings_changed:
+            logging.getLogger().warning(
+                "alass produced no timestamp changes against %s; keeping the downloaded subtitle unchanged",
+                reference_name,
             )
-            with open(output_path, "r", encoding="utf-8-sig") as aligned_file:
-                aligned_subtitle = aligned_file.read()
-            if not parse_subtitles(aligned_subtitle):
-                raise ValueError("alass did not produce a recognizable SRT")
-            os.replace(output_path, subtitle_path)
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            detail = (
-                error.stderr.strip()
-                if isinstance(error, subprocess.CalledProcessError) and error.stderr
-                else str(error)
-            )
-            logging.getLogger().warning("alass could not align subtitle timings: %s", detail)
             return False
+        os.replace(output_path, subtitle_path)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        detail = (
+            error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+        )
+        logging.getLogger().warning("alass could not align subtitle timings: %s", detail)
+        return False
+    finally:
+        for temporary_path in temporary_paths:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                logging.getLogger().warning("Could not remove temporary Alass file %s: %s", temporary_path, error)
 
-    logging.getLogger().warning("alass adjusted timings, but subtitle content could not be verified")
+    if content_verified:
+        logging.getLogger().info("alass adjusted subtitle timings against %s", reference_name)
+    else:
+        logging.getLogger().warning(
+            "alass adjusted subtitle timings against %s, but content remains unverified",
+            reference_name,
+        )
     return True
 
 
@@ -711,6 +1034,13 @@ def _process_existing_subtitle(
     existing_subtitle: bool = True,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
     defer_signature_on_alignment_failure: bool = False,
+    save_extracted: bool = False,
+    subdir: bool = False,
+    asr_engine: str = ASR_DEFAULT_ENGINE,
+    asr_model: str = ASR_DEFAULT_MODEL,
+    save_asr_audio: bool = False,
+    asr_samples: Optional[int] = None,
+    refine_asr: bool = False,
 ) -> _SubtitleProcessResult:
     log = logging.getLogger()
     alignment_failed = False
@@ -744,24 +1074,28 @@ def _process_existing_subtitle(
             if references is None:
                 references = read_reference_subtitles(movie_path)
             references = _exclude_current_subtitle_reference(references, subtitle_path)
-            if references:
-                alignment = synchronize_subtitle_file(
+            with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+                has_candidate_cues = bool(parse_subtitles(subtitle_file.read()))
+            if not references and not has_candidate_cues:
+                log.log(PROGRESS_LEVEL, "No original subtitle tracks or valid subtitle cues; skipping synchronization")
+            else:
+                alignment = _synchronize_subtitle_with_asr(
                     subtitle_path,
                     references,
-                    movie_path=movie_path,
-                    language=language,
+                    movie_path,
+                    language,
                     ocr_concurrency=ocr_concurrency,
                     ocr_references=ocr_references,
+                    save_extracted=save_extracted,
+                    subdir=subdir,
+                    asr_engine=asr_engine,
+                    asr_model=asr_model,
+                    save_asr_audio=save_asr_audio,
+                    asr_samples=asr_samples,
+                    refine_asr=refine_asr,
                 )
                 alignment_failed = alignment is None
                 alignment_succeeded = alignment is not None
-            else:
-                message = (
-                    "No original subtitle tracks found; leaving existing subtitle unchanged"
-                    if existing_subtitle
-                    else "No original subtitle tracks found; skipping timestamp synchronization"
-                )
-                log.log(PROGRESS_LEVEL, message)
         if (
             signature is not None
             and not (alignment_failed and defer_signature_on_alignment_failure)
@@ -771,7 +1105,7 @@ def _process_existing_subtitle(
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         log.error("Could not update existing subtitle for %s: %s", movie_path, error)
         return _SubtitleProcessResult(EXIT_CODE_FAILED)
-    return _SubtitleProcessResult(EXIT_CODE_OK, alignment_failed, alignment_succeeded)
+    return _SubtitleProcessResult(EXIT_CODE_OK, alignment_failed, alignment_succeeded, references)
 
 
 @dataclass
@@ -779,6 +1113,7 @@ class _SubtitleProcessResult:
     exit_code: int
     alignment_failed: bool = False
     alignment_succeeded: bool = False
+    references: Optional[List[Tuple[str, str]]] = None
 
 
 @dataclass
@@ -859,6 +1194,11 @@ def _download_batch_movie(
             src=args.src,
             lang=args.lang,
             defer_sync=not args.no_sync,
+            asr_engine=getattr(args, "asr_engine", ASR_DEFAULT_ENGINE),
+            asr_model=getattr(args, "asr_model", ASR_DEFAULT_MODEL),
+            save_asr_audio=getattr(args, "save_asr_audio", False),
+            asr_samples=getattr(args, "asr_samples", None),
+            refine_asr=getattr(args, "alass", False),
         )
     except SystemExit as error:
         code = error.code if isinstance(error.code, int) else EXIT_CODE_FAILED
@@ -938,7 +1278,7 @@ def _process_batch_pipeline(
                             if not args.no_sync or save_extracted:
                                 if save_extracted:
                                     reference_future = extraction_executor.submit(
-                                        _read_sync_references if not args.no_sync else read_reference_subtitles,
+                                        _read_sync_references,
                                         movie_path,
                                         True,
                                         args.subdir,
@@ -1010,6 +1350,8 @@ def _process_batch_pipeline(
                                         job.alignment_succeeded = (
                                             result.exit_code == EXIT_CODE_OK and result.alignment_succeeded
                                         )
+                                        if result.references is not None:
+                                            job.references = result.references
                                         if (
                                             result.alignment_failed
                                             and (job.existing_subtitle_path is None or job.retry_intermediate)
@@ -1026,20 +1368,24 @@ def _process_batch_pipeline(
                                                 getattr(args, "year", None),
                                                 browser_catalog,
                                                 args.from_enc,
+                                                save_extracted=getattr(args, "save_extracted", False),
+                                                subdir=args.subdir,
+                                                asr_engine=getattr(args, "asr_engine", ASR_DEFAULT_ENGINE),
+                                                asr_model=getattr(args, "asr_model", ASR_DEFAULT_MODEL),
+                                                save_asr_audio=getattr(args, "save_asr_audio", False),
+                                                asr_samples=getattr(args, "asr_samples", None),
+                                                refine_asr=getattr(args, "alass", False),
                                             )
-                                            if args.signature and append_signature(job.subtitle_path, args.signature):
-                                                log.log(PROGRESS_LEVEL, "Appended subtitle signature")
-                                        if (
-                                            result.alignment_failed
-                                            and not job.alignment_succeeded
-                                            and (job.existing_subtitle_path is None or job.retry_intermediate)
-                                            and args.src is None
-                                        ):
+                                        if getattr(args, "alass", False):
                                             job.alass_applied = _try_alass_alignment(
                                                 job.movie_path,
                                                 job.subtitle_path,
                                                 job.references or [],
+                                                content_verified=job.alignment_succeeded,
                                             )
+                                            job.alignment_succeeded = job.alignment_succeeded and job.alass_applied
+                                        if args.signature and append_signature(job.subtitle_path, args.signature):
+                                            log.log(PROGRESS_LEVEL, "Appended subtitle signature")
                                 except Exception as error:
                                     if stage in ("ocr", "ocr_extract"):
                                         if job.ocr_tracks is not None:
@@ -1108,6 +1454,13 @@ def _process_batch_pipeline(
                                     defer_signature_on_alignment_failure=(
                                         job.existing_subtitle_path is None and args.src is None
                                     ),
+                                    save_extracted=getattr(args, "save_extracted", False),
+                                    subdir=args.subdir,
+                                    asr_engine=getattr(args, "asr_engine", ASR_DEFAULT_ENGINE),
+                                    asr_model=getattr(args, "asr_model", ASR_DEFAULT_MODEL),
+                                    save_asr_audio=getattr(args, "save_asr_audio", False),
+                                    asr_samples=getattr(args, "asr_samples", None),
+                                    refine_asr=getattr(args, "alass", False),
                                 )
                                 active[sync_future] = (job, "synchronize")
 
@@ -1182,7 +1535,48 @@ def cli_main():
                     exit(EXIT_CODE_NO_SUCH_MOVIE)
                 movie_paths = [movie_path]
             for movie_path in movie_paths:
-                extract_embedded_subtitles(movie_path, subdir=args.subdir, suffix=args.suffix)
+                has_embedded_subtitles = extract_embedded_subtitles(movie_path, subdir=args.subdir, suffix=args.suffix)
+                asr_engine = getattr(args, "asr_engine", ASR_DEFAULT_ENGINE)
+                asr_model = getattr(args, "asr_model", ASR_DEFAULT_MODEL)
+                asr_samples = getattr(args, "asr_samples", None)
+                if (
+                    not has_embedded_subtitles
+                    or asr_engine != ASR_DEFAULT_ENGINE
+                    or asr_model != ASR_DEFAULT_MODEL
+                    or getattr(args, "save_extracted", False)
+                    or getattr(args, "save_asr_audio", False)
+                    or asr_samples is not None
+                ):
+                    log.info(
+                        "Generating a sampled English %s/%s transcript%s",
+                        asr_engine,
+                        asr_model,
+                        " ({}% of audio)".format(asr_samples) if asr_samples is not None else "",
+                    )
+                    phases = list(ASR_SAMPLING_PHASES[1:]) if asr_samples is not None else ["uniform"]
+                    if asr_samples is not None:
+                        phases *= 2
+                    transcript = ""
+                    for phase in phases:
+                        sample_options = {} if asr_samples is None else {"sample_percentage": asr_samples}
+                        new_transcript = _generate_asr_transcript(
+                            movie_path,
+                            asr_engine,
+                            asr_model,
+                            phase,
+                            save_asr_audio=getattr(args, "save_asr_audio", False),
+                            **sample_options,
+                        )
+                        if new_transcript:
+                            transcript = (
+                                new_transcript
+                                if not transcript and len(phases) == 1
+                                else merge_transcripts(transcript, new_transcript)
+                            )
+                    if not transcript:
+                        log.warning("%s | ASR did not produce a usable English transcript", path.basename(movie_path))
+                    else:
+                        _save_asr_transcript(movie_path, transcript, asr_engine, asr_model, args.subdir)
             exit(EXIT_CODE_OK)
         if path.isdir(args.movie_path):
             if args.target or args.hash:

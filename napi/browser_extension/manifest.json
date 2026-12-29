@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
   "name": "napi-py browser bridge",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Connects napi-py to Napiprojekt pages opened in your browser.",
   "icons": {
     "16": "icon16.png",
     "32": "icon32.png",
-    "48": "icon48.png",
+    "64": "icon64.png",
     "128": "icon128.png"
   },
   "action": {

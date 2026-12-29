@@ -8,8 +8,9 @@ clean:
 	@rm -rf .mypy_cache .pytest_cache dist
 
 configure:
-	@echo "---- Syncing the Python 3.13 project, OCR, translation, and WhisperX dependencies ----"
-	@$(PDM) sync --dev -G ocr -G whisperx
+	@echo "---- Syncing the Python 3.13 project, OCR, translation, and ASR dependencies ----"
+	@$(PDM) sync --dev -G ocr -G stable-ts -G stable-ts-fw -G whisperx
+	@$(PDM) run python -m napi.configure_alass
 	@$(PDM) run python -m napi.configure_whisperx_gpu
 	@$(PDM) run python -m napi.configure_gpu_ocr
 

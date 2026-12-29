@@ -17,6 +17,8 @@ Homepage = "https://github.com/emkor/napi-py"
 Repository = "https://github.com/emkor/napi-py"
 
 [project.optional-dependencies]
+stable-ts = ["stable-ts>=2.19,<3"]
+stable-ts-fw = ["stable-ts[fw]>=2.19,<3"]
 browser = ["playwright>=1.40,<2.0"]
 ocr = [
     "argostranslate>=1.11,<2",
