@@ -27,6 +27,12 @@ _media_extraction_lock = Lock()
 TIMESTAMP_PATTERN = re.compile(
     r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*" r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})"
 )
+DURATION_MARKUP_PATTERN = re.compile(r"<[^>]*>|{\\[^}]*}")
+MIN_CUE_DURATION_SECONDS = 1.0
+MAX_CUE_DURATION_SECONDS = 7.0
+MIN_CUE_CHARACTERS_PER_SECOND = 5.0
+MAX_CUE_CHARACTERS_PER_SECOND = 20.0
+MIN_CUE_GAP_SECONDS = 0.05
 MIN_SYNC_SCALE = 0.95
 MAX_SYNC_SCALE = 1.05
 START_MATCH_TOLERANCE_SECONDS = 2.5
@@ -427,6 +433,8 @@ def _correct_candidate_starts_from_reference(
     candidate: List[Cue],
     reference: List[Cue],
     cue_matches: List[Tuple[int, int]],
+    scale: float = 1.0,
+    offset: float = 0.0,
 ) -> Optional[Tuple[List[Cue], int, float]]:
     if len(cue_matches) < 3:
         return None
@@ -434,10 +442,30 @@ def _correct_candidate_starts_from_reference(
     offsets_by_time: Dict[float, List[float]] = {}
     for candidate_index, reference_index in cue_matches:
         candidate_time = candidate[candidate_index].start
-        offsets_by_time.setdefault(candidate_time, []).append(reference[reference_index].start - candidate_time)
+        fitted_time = scale * candidate_time + offset
+        offsets_by_time.setdefault(candidate_time, []).append(reference[reference_index].start - fitted_time)
     anchors = sorted((time, median(offsets)) for time, offsets in offsets_by_time.items())
     if len(anchors) < 3:
         return None
+
+    global_center = median(value for _, value in anchors)
+    global_deviation = median(abs(value - global_center) for _, value in anchors)
+    filtered_anchors = []
+    for index, anchor in enumerate(anchors):
+        neighbors = anchors[max(0, index - 2) : index] + anchors[index + 1 : index + 3]
+        center = median(value for _, value in neighbors)
+        deviation = median(abs(value - center) for _, value in neighbors)
+        outlier_limit = max(1.0, 3 * 1.4826 * deviation, 3 * 1.4826 * global_deviation)
+        if abs(anchor[1] - center) <= outlier_limit:
+            filtered_anchors.append(anchor)
+    if len(filtered_anchors) < 5:
+        return None
+
+    candidate_span = max(cue.start for cue in candidate) - min(cue.start for cue in candidate)
+    required_anchor_span = min(600.0, max(30.0, candidate_span * 0.2))
+    if filtered_anchors[-1][0] - filtered_anchors[0][0] < required_anchor_span:
+        return None
+    anchors = filtered_anchors
 
     def offset_at(time: float) -> float:
         if time <= anchors[0][0]:
@@ -454,9 +482,9 @@ def _correct_candidate_starts_from_reference(
     adjusted_count = 0
     maximum_adjustment = 0.0
     for cue in candidate:
-        offset = offset_at(cue.start)
-        start = max(0.0, cue.start + offset)
-        end = max(start, cue.end + offset)
+        local_offset = offset_at(cue.start)
+        start = max(0.0, scale * cue.start + offset + local_offset)
+        end = max(start, start + cue.end - cue.start)
         corrected.append(Cue(start, end, cue.text))
         if abs(start - cue.start) >= 0.001:
             adjusted_count += 1
@@ -932,6 +960,62 @@ def _render_subtitles(cues: List[Cue], scale: float, offset: float) -> str:
     return "\n\n".join(rendered) + "\n"
 
 
+def normalize_cue_durations(cues: List[Cue]) -> Tuple[int, int, int, int]:
+    original_ends = {id(cue): cue.end for cue in cues}
+    for cue in cues:
+        visible_text = DURATION_MARKUP_PATTERN.sub("", cue.text).replace("\n", " ")
+        visible_characters = len(visible_text.strip())
+        if not visible_characters:
+            continue
+
+        minimum_duration = max(
+            MIN_CUE_DURATION_SECONDS,
+            visible_characters / MAX_CUE_CHARACTERS_PER_SECOND,
+        )
+        maximum_duration = min(
+            MAX_CUE_DURATION_SECONDS,
+            max(
+                MIN_CUE_DURATION_SECONDS,
+                visible_characters / MIN_CUE_CHARACTERS_PER_SECOND,
+            ),
+        )
+        current_duration = max(0.0, cue.end - cue.start)
+        cue.end = cue.start + min(max(current_duration, minimum_duration), maximum_duration)
+
+    overlapping_cues = 0
+    ordered_cues = sorted(cues, key=lambda cue: (cue.start, cue.end))
+    for cue, next_cue in zip(ordered_cues, ordered_cues[1:]):
+        latest_end = next_cue.start - MIN_CUE_GAP_SECONDS
+        if cue.end <= latest_end:
+            continue
+        if latest_end <= cue.start:
+            overlapping_cues += 1
+            continue
+        cue.end = latest_end
+        overlapping_cues += 1
+
+    shortened = sum(cue.end < original_ends[id(cue)] - 0.001 for cue in cues)
+    extended = sum(cue.end > original_ends[id(cue)] + 0.001 for cue in cues)
+    unresolved_overlaps = sum(
+        cue.end > next_cue.start - MIN_CUE_GAP_SECONDS for cue, next_cue in zip(ordered_cues, ordered_cues[1:])
+    )
+    return shortened, extended, overlapping_cues - unresolved_overlaps, unresolved_overlaps
+
+
+def normalize_subtitle_file_durations(subtitle_path: str) -> Tuple[int, int, int, int]:
+    with open(subtitle_path, "r", encoding="utf-8-sig", errors="replace") as subtitle_file:
+        cues = parse_subtitles(subtitle_file.read())
+    if not cues:
+        log.warning("Subtitle has no recognizable SRT cues; skipping cue-duration normalization")
+        return 0, 0, 0, 0
+
+    result = normalize_cue_durations(cues)
+    if any(result[:3]):
+        with open(subtitle_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
+            subtitle_file.write(_render_subtitles(cues, 1.0, 0.0))
+    return result
+
+
 def _read_sidecar(movie_path: str) -> List[Tuple[str, str]]:
     sidecar = os.path.splitext(movie_path)[0] + ".srt"
     if not os.path.isfile(sidecar):
@@ -1401,6 +1485,7 @@ def synchronize_subtitle_file(
     total_offset = 0.0
     last_alignment: Optional[Tuple[str, List[Cue]]] = None
     last_match_count = 0
+    selected_reference_name: Optional[str] = None
 
     for _ in range(8):
         transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
@@ -1410,6 +1495,8 @@ def synchronize_subtitle_file(
         embedded_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         other_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         for name, reference in parsed_references:
+            if selected_reference_name is not None and name != selected_reference_name:
+                continue
             is_ocr_reference = name.startswith("embedded: OCR ")
             is_transcript_reference = _is_english_text_reference(name)
             is_asr_reference = name.startswith(("asr:", "whisperx:"))
@@ -1472,11 +1559,10 @@ def synchronize_subtitle_file(
             break
 
         last_match_count, name, scale, offset, reference = max(transforms, key=lambda value: value[0])
+        selected_reference_name = name
         last_alignment = (name, reference)
         if on_alignment_source is not None:
             on_alignment_source(name)
-        if abs(scale - 1.0) < 0.0001 and abs(offset) < 0.25:
-            break
 
         working_candidate = [
             Cue(scale * cue.start + offset, scale * cue.end + offset, cue.text) for cue in working_candidate
@@ -1488,6 +1574,8 @@ def synchronize_subtitle_file(
             ]
         total_scale = scale * total_scale
         total_offset = scale * total_offset + offset
+        if abs(scale - 1.0) < 0.0001 and abs(offset) < 0.25:
+            break
 
     if last_alignment is None:
         log.warning("%sCould not align downloaded subtitles with the original timestamps", prefix)
@@ -1497,12 +1585,18 @@ def synchronize_subtitle_file(
     text_alignment_candidate = working_translated_candidate
     if text_alignment_candidate is None and language == "eng":
         text_alignment_candidate = working_candidate
-    if name.startswith("embedded:") and _is_english_text_reference(name) and text_alignment_candidate is not None:
+    if _is_english_text_reference(name) and text_alignment_candidate is not None:
         cue_matches = _estimate_text_cue_matches(reference, text_alignment_candidate)
-        correction = _correct_candidate_starts_from_reference(candidate, reference, cue_matches)
+        correction = _correct_candidate_starts_from_reference(
+            candidate,
+            reference,
+            cue_matches,
+            total_scale,
+            total_offset,
+        )
         if correction is not None:
             corrected_candidate, adjusted_count, maximum_adjustment = correction
-            if maximum_adjustment < 0.25:
+            if maximum_adjustment < 0.01:
                 log.log(
                     PROGRESS_LEVEL,
                     "%sDownloaded subtitle starts already match %s (%d text-matched English cues)",
@@ -1523,7 +1617,7 @@ def synchronize_subtitle_file(
             )
             return True
 
-    if abs(total_scale - 1.0) < 0.001 and abs(total_offset) < 1.0:
+    if abs(total_scale - 1.0) < 0.000001 and abs(total_offset) < 0.01:
         log.log(
             PROGRESS_LEVEL,
             "%sDownloaded subtitle timestamps already match %s "

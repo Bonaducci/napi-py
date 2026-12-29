@@ -705,8 +705,39 @@ def test_sync_prefers_embedded_text_over_ocr_and_asr(tmp_path):
         on_alignment_source=selected_sources.append,
     )
 
-    assert selected_sources[0] == "embedded: English [eng]"
+    assert selected_sources
+    assert set(selected_sources) == {"embedded: English [eng]"}
     assert "00:00:10,000 --> 00:00:11,000" in subtitle_path.read_text(encoding="utf-8")
+
+
+def test_duration_normalization_preserves_starts_caps_text_duration_and_resolves_overlap():
+    from napi.subtitle_sync import Cue, normalize_cue_durations
+
+    cues = [
+        Cue(10, 30, "A" * 100),
+        Cue(12, 12.5, "This is readable text."),
+        Cue(14, 40, "<i>x</i>"),
+    ]
+
+    shortened, extended, overlap_clipped, unresolved_overlaps = normalize_cue_durations(cues)
+
+    assert [cue.start for cue in cues] == [10, 12, 14]
+    assert [cue.end for cue in cues] == pytest.approx([11.95, 13.1, 15.0])
+    assert (shortened, extended, overlap_clipped, unresolved_overlaps) == (2, 1, 1, 0)
+    assert all(cue.end <= next_cue.start for cue, next_cue in zip(cues, cues[1:]))
+
+
+def test_duration_normalization_reports_overlaps_that_require_moving_starts():
+    from napi.subtitle_sync import Cue, normalize_cue_durations
+
+    cues = [Cue(10, 20, "Same-time cue"), Cue(10, 20, "Another cue")]
+
+    shortened, extended, overlap_clipped, unresolved_overlaps = normalize_cue_durations(cues)
+
+    assert [cue.start for cue in cues] == [10, 10]
+    assert unresolved_overlaps == 1
+    assert overlap_clipped == 0
+    assert shortened + extended == 2
 
 
 def test_sync_matches_split_and_merged_cues_by_words():
@@ -781,6 +812,86 @@ def test_sync_fits_text_transform_with_timing_outliers():
     assert transform[0] == pytest.approx(scale, abs=0.0005)
     assert transform[1] == pytest.approx(offset, abs=0.1)
     assert transform[2] == len(candidate)
+
+
+@pytest.mark.parametrize("reference_name", ["embedded: English [eng]", "asr: stable-ts large-v3"])
+def test_text_references_refine_local_cue_starts_consistently(tmp_path, reference_name):
+    from napi.subtitle_sync import Cue, _render_subtitles
+
+    offsets = [0.4, -0.4, 0.6, -0.6, 0.8, -0.8]
+    candidate = [
+        Cue(100 + index * 20, 102 + index * 20, "Distinctive phrase number {}".format(index))
+        for index in range(len(offsets))
+    ]
+    reference = [
+        Cue(cue.start + offsets[index], cue.end + offsets[index], cue.text) for index, cue in enumerate(candidate)
+    ]
+    subtitle_path = tmp_path / "candidate.srt"
+    subtitle_path.write_text(_render_subtitles(candidate, 1.0, 0.0), encoding="utf-8")
+
+    result = synchronize_subtitle_file(
+        str(subtitle_path),
+        [(reference_name, _render_subtitles(reference, 1.0, 0.0))],
+        language="eng",
+    )
+
+    assert result is True
+    aligned = parse_subtitles(subtitle_path.read_text(encoding="utf-8"))
+    assert [cue.start for cue in aligned] == pytest.approx([cue.start for cue in reference], abs=0.01)
+
+
+def test_sync_applies_subtle_asr_scale_drift_instead_of_treating_it_as_identity(tmp_path):
+    from napi.subtitle_sync import Cue, _render_subtitles
+
+    scale = 1.0008
+    candidate = [
+        Cue(30 + index * 300, 32 + index * 300, "Distinctive phrase number {}".format(index)) for index in range(12)
+    ]
+    reference = [Cue(scale * cue.start, scale * cue.end, cue.text) for cue in candidate]
+    subtitle_path = tmp_path / "candidate.srt"
+    subtitle_path.write_text(_render_subtitles(candidate, 1.0, 0.0), encoding="utf-8")
+
+    result = synchronize_subtitle_file(
+        str(subtitle_path),
+        [("asr: stable-ts large-v3", _render_subtitles(reference, 1.0, 0.0))],
+        language="eng",
+    )
+
+    assert result is True
+    aligned = parse_subtitles(subtitle_path.read_text(encoding="utf-8"))
+    assert aligned[-1].start == pytest.approx(reference[-1].start, abs=0.01)
+    assert aligned[-1].start - candidate[-1].start > 2.5
+
+
+@pytest.mark.parametrize(
+    "reference_name",
+    ["embedded: English [eng]", "embedded: OCR English stream 3", "asr: stable-ts large-v3"],
+)
+def test_local_timing_refinement_rejects_an_isolated_bad_reference_cue(tmp_path, reference_name):
+    from napi.subtitle_sync import Cue, _render_subtitles
+
+    candidate = [
+        Cue(100 + index * 20, 102 + index * 20, "Distinctive phrase number {}".format(index)) for index in range(6)
+    ]
+    offsets = [0.4, -0.4, 0.6, 5.0, -0.6, 0.8]
+    reference = [
+        Cue(cue.start + offsets[index], cue.end + offsets[index], cue.text) for index, cue in enumerate(candidate)
+    ]
+    subtitle_path = tmp_path / "candidate.srt"
+    subtitle_path.write_text(_render_subtitles(candidate, 1.0, 0.0), encoding="utf-8")
+
+    result = synchronize_subtitle_file(
+        str(subtitle_path),
+        [(reference_name, _render_subtitles(reference, 1.0, 0.0))],
+        language="eng",
+    )
+
+    assert result is True
+    aligned = parse_subtitles(subtitle_path.read_text(encoding="utf-8"))
+    assert aligned[2].start == pytest.approx(reference[2].start, abs=0.01)
+    assert aligned[4].start == pytest.approx(reference[4].start, abs=0.01)
+    assert aligned[3].start == pytest.approx(candidate[3].start, abs=1.0)
+    assert abs(aligned[3].start - reference[3].start) > 4
 
 
 def test_sync_rejects_large_asr_correction_with_only_local_matches(tmp_path):
@@ -956,12 +1067,42 @@ def test_save_extracted_asr_transcript_preserves_successful_embedded_alignment(t
         save_extracted=True,
         asr_engine="stable-ts",
         asr_model="large-v3",
+        suffix="alt",
     )
 
     assert result is True
     assert references[0] == embedded_references[0]
     assert references[1][0] == "asr: stable-ts large-v3"
-    assert saved == [(transcript.rstrip(), "eng-stable-ts-large-v3", True)]
+    assert saved == [(transcript.rstrip(), "alt.eng-stable-ts-large-v3", True)]
+
+
+def test_read_sync_references_names_extracted_files_with_user_suffix(tmp_path, monkeypatch):
+    import napi.main as cli
+
+    calls = []
+
+    def fake_read_references(movie, save_extracted, subdir, extracted_suffix="eng"):
+        calls.append((movie, save_extracted, subdir, extracted_suffix))
+        return []
+
+    monkeypatch.setattr(cli, "read_reference_subtitles", fake_read_references)
+
+    cli._read_sync_references(str(tmp_path / "Movie.mkv"), True, True, "alt")
+
+    assert calls == [(str(tmp_path / "Movie.mkv"), True, True, "alt.eng")]
+
+
+def test_saved_asr_transcripts_from_different_suffix_runs_do_not_overwrite(tmp_path):
+    import napi.main as cli
+
+    movie_path = str(tmp_path / "Movie.mkv")
+    cli._save_asr_transcript(movie_path, "first run", "stable-ts", "large-v3", False, "first")
+    cli._save_asr_transcript(movie_path, "second run", "stable-ts", "large-v3", False, "second")
+
+    first_path = tmp_path / "Movie.first.eng-stable-ts-large-v3.srt"
+    second_path = tmp_path / "Movie.second.eng-stable-ts-large-v3.srt"
+    assert first_path.read_text(encoding="utf-8-sig") == "first run"
+    assert second_path.read_text(encoding="utf-8-sig") == "second run"
 
 
 def test_save_asr_audio_forces_a_sample_after_successful_embedded_alignment(tmp_path, monkeypatch):
@@ -1140,7 +1281,7 @@ def test_asr_sync_reuses_cached_reference_before_synchronization(tmp_path, monke
         )
         is True
     )
-    assert references == [("asr: stable-ts large-v3", cached)]
+    assert references == [("asr: stable-ts large-v3-turbo", cached)]
 
 
 @pytest.mark.parametrize("model", ["large-v3-turbo", "large-v3"])
@@ -1485,7 +1626,7 @@ def test_asr_samples_are_cached_and_not_retranscribed(tmp_path, monkeypatch):
     first = support.transcribe_english_reference(str(movie_path), phase="uniform")
     assert support.transcribe_english_reference(str(movie_path), phase="uniform") is None
     second = support.transcribe_english_reference(str(movie_path), phase="shifted")
-    cached = support.cached_asr_reference(str(movie_path), "stable-ts", "large-v3")
+    cached = support.cached_asr_reference(str(movie_path), "stable-ts", "large-v3-turbo")
 
     assert first is not None and second is not None and cached is not None
     assert len(runner_calls) == 2
@@ -2388,18 +2529,17 @@ def test_english_pgs_ocr_reference_prevents_asr_when_it_synchronizes(tmp_path, m
     assert result is True
 
 
-def test_asr_is_used_after_embedded_text_and_ocr_references_fail(tmp_path, monkeypatch):
+def test_asr_is_not_used_when_embedded_text_or_ocr_is_available(tmp_path, monkeypatch):
     import napi.main as cli
 
     subtitle_path = tmp_path / "Nightmare.srt"
     subtitle_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
-    sync_results = iter((None, True))
     asr_calls = []
     monkeypatch.setattr(cli, "cached_asr_reference", lambda *_args: None)
     monkeypatch.setattr(
         cli,
         "synchronize_subtitle_file",
-        lambda *_args, **_kwargs: next(sync_results),
+        lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
         cli,
@@ -2415,8 +2555,32 @@ def test_asr_is_used_after_embedded_text_and_ocr_references_fail(tmp_path, monke
         ocr_references=[("embedded: OCR English stream 7", "1\n00:00:01,000 --> 00:00:02,000\nHello\n")],
     )
 
-    assert result is True
-    assert asr_calls == [True]
+    assert result is None
+    assert asr_calls == []
+
+
+def test_alass_audio_aligns_asr_transcript_against_movie(tmp_path, monkeypatch):
+    import napi.main as cli
+
+    movie_path = tmp_path / "Episode.mkv"
+    movie_path.touch()
+    transcript = "1\n00:00:20,000 --> 00:00:21,000\nASR words\n"
+    aligned_transcript = "1\n00:00:10,000 --> 00:00:11,000\nASR words\n"
+    commands = []
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        assert command[1] == str(movie_path)
+        with open(command[2], encoding="utf-8-sig") as source:
+            assert source.read() == transcript
+        with open(command[3], "w", encoding="utf-8") as output:
+            output.write(aligned_transcript)
+
+    monkeypatch.setattr(cli, "_find_alass_executable", lambda: "alass-cli.exe")
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    assert cli._align_asr_transcript_to_audio(str(movie_path), transcript) == aligned_transcript
+    assert len(commands) == 1
 
 
 def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
@@ -2727,16 +2891,20 @@ def test_alternate_catalog_sources_continue_until_alignment_succeeds(tmp_path, m
             os.remove(source)
             return destination
 
-    def fake_sync(subtitle_path, *_args, **_kwargs):
+    def fake_sync(subtitle_path, *_args, **kwargs):
         with open(subtitle_path, "r", encoding="utf-8-sig") as subtitle_file:
             text = subtitle_file.read()
         alignment_attempts.append(text)
-        return False if text == good_subtitle else None
+        if text == good_subtitle:
+            kwargs["on_alignment_source"]("embedded: reference")
+            return False
+        return None
 
     monkeypatch.setattr(cli, "NapiPy", FakeNapi)
     monkeypatch.setattr(cli, "get_video_duration", lambda _: 3600)
     monkeypatch.setattr(cli, "search_candidates", lambda *args, **kwargs: candidates)
     monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
+    selected_sources = []
 
     used_alternative = cli._try_alternative_catalog_subtitles(
         str(movie_path),
@@ -2749,9 +2917,11 @@ def test_alternate_catalog_sources_continue_until_alignment_succeeds(tmp_path, m
         None,
         None,
         None,
+        alignment_source=selected_sources,
     )
 
     assert used_alternative is True
+    assert selected_sources == ["embedded: reference"]
     assert download_calls == ["same", "bad", "good"]
     assert alignment_attempts == [bad_subtitle, good_subtitle]
     assert target_path.read_text(encoding="utf-8-sig") == good_subtitle
@@ -2777,7 +2947,7 @@ def test_alternate_catalog_sources_continue_until_alignment_succeeds(tmp_path, m
     assert preserved_path.read_text(encoding="utf-8") == current_subtitle
 
 
-def test_alass_prefers_embedded_text_then_ocr_then_asr(tmp_path, monkeypatch):
+def test_alass_uses_the_selected_synchronization_reference(tmp_path, monkeypatch):
     import napi.main as cli
 
     movie_path = tmp_path / "Episode.mkv"
@@ -2809,17 +2979,13 @@ def test_alass_prefers_embedded_text_then_ocr_then_asr(tmp_path, monkeypatch):
     assert cli._try_alass_alignment(
         str(movie_path),
         str(subtitle_path),
-        [
-            ("asr: stable-ts large-v3", reference),
-            ("embedded: OCR English stream 3", ocr_reference),
-            ("embedded: English [eng]", embedded_reference),
-        ],
+        ("embedded: OCR English stream 3", ocr_reference),
     )
 
     assert cli.path.basename(commands[0][1]).startswith(".napi-alass-reference-")
     assert commands[0][2] == str(subtitle_path)
-    assert embedded_reference in reference_texts[0]
-    assert ocr_reference not in reference_texts[0]
+    assert ocr_reference in reference_texts[0]
+    assert embedded_reference not in reference_texts[0]
     assert reference not in reference_texts[0]
     assert subtitle_path.read_bytes().startswith(b"\xef\xbb\xbf")
     assert subtitle_path.read_text(encoding="utf-8-sig") == "1\n00:00:10,000 --> 00:00:11,000\nPolish cue\n"
@@ -2829,18 +2995,19 @@ def test_alass_prefers_embedded_text_then_ocr_then_asr(tmp_path, monkeypatch):
     assert cli._try_alass_alignment(
         str(movie_path),
         str(subtitle_path),
-        [
-            ("asr: stable-ts large-v3", reference),
-            ("embedded: OCR English stream 3", ocr_reference),
-        ],
+        ("asr: stable-ts large-v3", reference),
     )
-    assert ocr_reference in reference_texts[1]
-    assert reference not in reference_texts[1]
+    assert reference in reference_texts[1]
+    assert ocr_reference not in reference_texts[1]
 
     subtitle_path.write_text("1\n00:00:20,000 --> 00:00:21,000\nPolish cue\n", encoding="utf-8")
-    assert cli._try_alass_alignment(str(movie_path), str(subtitle_path), [("asr: stable-ts large-v3", reference)])
+    assert cli._try_alass_alignment(
+        str(movie_path),
+        str(subtitle_path),
+        ("asr: stable-ts large-v3", reference),
+    )
     assert reference in reference_texts[2]
-    assert not cli._try_alass_alignment(str(movie_path), str(subtitle_path), [])
+    assert not cli._try_alass_alignment(str(movie_path), str(subtitle_path), None)
 
 
 def test_find_alass_executable_checks_repo_local_tools_directory(tmp_path, monkeypatch):
@@ -2877,7 +3044,7 @@ def test_alass_noop_is_not_reported_as_a_successful_realignment(tmp_path, monkey
     assert not cli._try_alass_alignment(
         str(movie_path),
         str(subtitle_path),
-        [("asr: stable-ts large-v3", "1\n00:00:10,000 --> 00:00:11,000\nASR words\n")],
+        ("asr: stable-ts large-v3", "1\n00:00:10,000 --> 00:00:11,000\nASR words\n"),
     )
     assert subtitle_path.read_text(encoding="utf-8") == original
 
@@ -2942,8 +3109,11 @@ def test_batch_retries_alternatives_after_alignment_failure(tmp_path, monkeypatc
     assert not movie_path.with_name("Episode.S01E01.processing.srt").exists()
 
 
-@pytest.mark.parametrize("alass_succeeded", [True, False])
-def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch, alass_succeeded):
+@pytest.mark.parametrize(
+    ("alass_succeeded", "fix_durations"),
+    [(True, True), (False, True), (True, False)],
+)
+def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch, alass_succeeded, fix_durations):
     import argparse
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2956,6 +3126,7 @@ def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch,
     movie_path.write_bytes(b"video")
     signature = "Synchro: <i>Bonaducci</i>"
     alass_calls = []
+    timing_steps = []
 
     def fake_download(_movie, download_args, _browser_catalog):
         with open(download_args.target, "w", encoding="utf-8") as subtitle_file:
@@ -2981,15 +3152,26 @@ def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch,
             lang="pol",
             debug=False,
             alass=True,
+            alass_asr=False,
+            fix_durations=fix_durations,
         ),
     )
     monkeypatch.setattr(cli, "_download_batch_movie", fake_download)
-    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [("embedded", "reference")])
-    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        cli,
+        "read_reference_subtitles",
+        lambda _: [("embedded: English [eng]", "1\n00:00:01,000 --> 00:00:02,000\nA line\n")],
+    )
+
+    def fake_sync(_subtitle_path, _references, **kwargs):
+        kwargs["on_alignment_source"]("embedded: English [eng]")
+        return True
+
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
     monkeypatch.setattr(
         cli,
         "_generate_asr_transcript",
-        lambda *_args, **_kwargs: "1\n00:00:02,000 --> 00:00:03,000\nASR words\n",
+        lambda *_args, **_kwargs: pytest.fail("--alass should not generate an ASR reference"),
     )
     monkeypatch.setattr(
         cli,
@@ -2997,13 +3179,19 @@ def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch,
         lambda *_args, **_kwargs: pytest.fail("A successfully aligned subtitle should not be retried"),
     )
 
-    def fake_alass(movie, subtitle, references, content_verified=False):
+    def fake_alass(movie, subtitle, reference, content_verified=False):
         assert content_verified
-        alass_calls.append((movie, subtitle, references))
-        assert any(name == "asr: stable-ts large-v3" for name, _ in references)
+        alass_calls.append((movie, subtitle, reference))
+        assert reference[0] == "embedded: English [eng]"
+        timing_steps.append("alass")
         return alass_succeeded
 
     monkeypatch.setattr(cli, "_try_alass_alignment", fake_alass)
+    monkeypatch.setattr(
+        cli,
+        "_normalize_downloaded_subtitle_durations",
+        lambda *_args: timing_steps.append("duration normalization"),
+    )
 
     with pytest.raises(SystemExit) as exit_info:
         cli.cli_main()
@@ -3016,11 +3204,110 @@ def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch,
     assert "A line" in content
     assert signature in content
     assert len(alass_calls) == 1
+    assert timing_steps == ["alass"] + (["duration normalization"] if fix_durations else [])
     assert not movie_path.with_name("Episode.S01E01.processing.srt").exists()
     if alass_succeeded:
         assert not movie_path.with_name("Episode.S01E01.unverified.srt").exists()
     else:
         assert not movie_path.with_suffix(".srt").exists()
+
+
+def test_download_batch_maps_alass_asr_option_to_audio_reference_alignment(monkeypatch):
+    import argparse
+
+    import napi.main as cli
+
+    captured = {}
+    monkeypatch.setattr(cli, "main", lambda *_args, **kwargs: captured.update(kwargs))
+    args = argparse.Namespace(
+        target="Episode.processing.srt",
+        hash=None,
+        from_enc=None,
+        catalog_url=None,
+        year=None,
+        signature=None,
+        no_sync=False,
+        subdir=False,
+        suffix=None,
+        src=None,
+        lang="pol",
+        alass=False,
+        alass_asr=True,
+    )
+
+    assert cli._download_batch_movie("Episode.mkv", args, None) == cli.EXIT_CODE_OK
+    assert captured["refine_asr"] is True
+
+
+def test_benchmark_reuses_asr_runs_and_references_for_all_24_variants(tmp_path, monkeypatch, caplog):
+    import argparse
+    import logging
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Movie.mkv"
+    movie_path.touch()
+    subtitle = "1\n00:00:10,000 --> 00:00:11,000\nBenchmark line\n"
+    asr_calls = []
+    audio_alass_calls = []
+    sync_calls = []
+    polish_alass_calls = []
+
+    def fake_download(_movie, download_args, _browser_catalog):
+        with open(download_args.target, "w", encoding="utf-8") as subtitle_file:
+            subtitle_file.write(subtitle)
+        return cli.EXIT_CODE_OK
+
+    def fake_generate(_movie, engine, model, phase, hints, **_kwargs):
+        asr_calls.append((engine, model, phase, hints))
+        return "1\n00:00:20,000 --> 00:00:21,000\n{} {}\n".format(engine, model)
+
+    def fake_audio_alass(_movie, transcript):
+        audio_alass_calls.append(transcript)
+        return transcript.replace("00:00:20,000 --> 00:00:21,000", "00:00:19,000 --> 00:00:20,000")
+
+    def fake_sync(output_path, references, **kwargs):
+        sync_calls.append((output_path, references))
+        kwargs["on_alignment_source"](references[0][0])
+        return True
+
+    def fake_polish_alass(movie, output_path, reference, content_verified=False):
+        assert content_verified
+        polish_alass_calls.append((movie, output_path, reference))
+        return True
+
+    monkeypatch.setattr(cli, "_download_batch_movie", fake_download)
+    monkeypatch.setattr(cli, "_generate_asr_transcript", fake_generate)
+    monkeypatch.setattr(cli, "_align_asr_transcript_to_audio", fake_audio_alass)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
+    monkeypatch.setattr(cli, "_try_alass_alignment", fake_polish_alass)
+    caplog.set_level(logging.INFO)
+    args = argparse.Namespace(
+        target=None,
+        suffix=None,
+        subdir=False,
+        hash=None,
+        no_sync=False,
+        signature="Benchmark signature",
+        lang="pol",
+        asr_samples=None,
+        save_asr_audio=False,
+    )
+
+    assert cli._run_benchmark_movie(str(movie_path), args, None) == cli.EXIT_CODE_OK
+
+    assert len(asr_calls) == 6
+    assert len(audio_alass_calls) == 6
+    assert len(sync_calls) == 24
+    assert len(polish_alass_calls) == 12
+    assert len(list(tmp_path.glob("Movie.*.eng.srt"))) == 12
+    assert len(list(tmp_path.glob("Movie.[sfw][lt][na][na].srt"))) == 24
+    assert (tmp_path / "Movie.slna.srt").exists()
+    assert (tmp_path / "Movie.slnn.srt").exists()
+    assert "Benchmark slna:" in caplog.text
+    assert "ASR Alass" in caplog.text
+    assert "sum" in caplog.text
+    assert not list(tmp_path.glob(".napi-benchmark-source-*.srt"))
 
 
 def test_batch_no_sync_keeps_download_marked_unverified(tmp_path, monkeypatch):
@@ -3639,7 +3926,7 @@ def test_cli_batch_synchronizes_with_process_workers(tmp_path, monkeypatch):
 
     assert exit_info.value.code == cli.EXIT_CODE_OK
     for movie_path in movie_paths:
-        assert "00:00:10,000 --> 00:00:11,500" in movie_path.with_suffix(".srt").read_text(encoding="utf-8")
+        assert "00:00:10,000 --> 00:00:11,000" in movie_path.with_suffix(".srt").read_text(encoding="utf-8")
 
 
 def test_cli_batch_no_sync_saves_extracted_subtitles_without_modifying_existing(tmp_path, monkeypatch):
@@ -3675,10 +3962,15 @@ def test_cli_batch_no_sync_saves_extracted_subtitles_without_modifying_existing(
     )
     monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path)])
     extracted_calls = []
+
+    def fake_read_references(movie, save_extracted, subdir, **_kwargs):
+        extracted_calls.append((movie, save_extracted, subdir))
+        return []
+
     monkeypatch.setattr(
         cli,
         "read_reference_subtitles",
-        lambda movie, save_extracted, subdir: extracted_calls.append((movie, save_extracted, subdir)) or [],
+        fake_read_references,
     )
     monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *args, **kwargs: pytest.fail("should not sync"))
 
@@ -3829,16 +4121,34 @@ def test_asr_cli_defaults_and_legacy_whisperx_model_alias(monkeypatch):
 
     monkeypatch.setattr(sys, "argv", ["napi-py", "Example.mkv"])
     defaults = cli._parse_args()
-    assert (defaults.asr_engine, defaults.asr_model) == ("stable-ts", "large-v3")
+    assert (defaults.asr_engine, defaults.asr_model) == ("stable-ts", "large-v3-turbo")
     assert defaults.asr_samples is None
     assert defaults.save_asr_audio is False
-    assert defaults.alass is True
+    assert defaults.alass is False
+    assert defaults.alass_asr is True
+    assert defaults.fix_durations is True
+    assert defaults.benchmark is False
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--benchmark", "Example.mkv"])
+    assert cli._parse_args().benchmark is True
 
     monkeypatch.setattr(sys, "argv", ["napi-py", "--alass", "1", "Example.mkv"])
     assert cli._parse_args().alass is True
 
     monkeypatch.setattr(sys, "argv", ["napi-py", "--alass", "0", "Example.mkv"])
     assert cli._parse_args().alass is False
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--alass-asr", "1", "Example.mkv"])
+    assert cli._parse_args().alass_asr is True
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--alass-asr", "0", "Example.mkv"])
+    assert cli._parse_args().alass_asr is False
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--fix-durations", "0", "Example.mkv"])
+    assert cli._parse_args().fix_durations is False
+
+    monkeypatch.setattr(sys, "argv", ["napi-py", "--fix-durations", "1", "Example.mkv"])
+    assert cli._parse_args().fix_durations is True
 
     monkeypatch.setattr(sys, "argv", ["napi-py", "--asr-samples", "50", "Example.mkv"])
     assert cli._parse_args().asr_samples == 50
@@ -3869,14 +4179,13 @@ def test_extracted_subtitle_cannot_overwrite_download_output(tmp_path):
     movie_path = str(tmp_path / "Example.mkv")
     args = argparse.Namespace(save_extracted=True, subdir=False, target=None, suffix="eng")
 
-    with pytest.raises(ValueError, match="overwrite the extracted"):
-        cli._validate_extracted_subtitle_target(movie_path, args)
+    cli._validate_extracted_subtitle_target(movie_path, args)
     args.target = str(tmp_path / "Example.eng.2.srt")
     args.suffix = None
     with pytest.raises(ValueError, match="overwrite the extracted"):
         cli._validate_extracted_subtitle_target(movie_path, args)
-    args.target = None
-    args.suffix = "eng-stable-ts-large-v3"
+    args.target = str(tmp_path / "Example.alt.eng-stable-ts-large-v3.srt")
+    args.suffix = "alt"
     with pytest.raises(ValueError, match="overwrite the extracted"):
         cli._validate_extracted_subtitle_target(movie_path, args)
 
@@ -3964,12 +4273,13 @@ def test_cli_extract_transcribes_english_when_no_embedded_subtitle_exists(tmp_pa
     monkeypatch.setattr(
         cli,
         "_generate_asr_transcript",
-        lambda _movie, engine, model, phase, save_asr_audio=False: (
+        lambda _movie, engine, model, phase, save_asr_audio=False, refine_asr=False: (
             transcript
-            if (engine, model, phase) == ("stable-ts-fw", "large-v3-turbo", "uniform") and save_asr_audio
+            if (engine, model, phase) == ("stable-ts-fw", "large-v3-turbo", "uniform") and save_asr_audio and refine_asr
             else pytest.fail("wrong ASR configuration")
         ),
     )
+    monkeypatch.setattr(cli, "_align_asr_transcript_to_audio", lambda _movie, text: text)
     monkeypatch.setattr(
         cli,
         "_process_batch_pipeline",
