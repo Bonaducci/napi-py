@@ -154,19 +154,44 @@ class NapiprojektBrowserCatalog:
         selected_catalog_url = response.get("catalog_url", catalog_url)
         if isinstance(selected_catalog_url, str):
             validate_catalog_url(selected_catalog_url)
-            log.info("Using Napiprojekt catalog page: %s", selected_catalog_url)
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Using Napiprojekt catalog page: %s",
+                os.path.basename(movie_path),
+                selected_catalog_url,
+            )
         selected_catalog_title = response.get("catalog_title")
         if isinstance(selected_catalog_title, str):
-            log.info("Napiprojekt selected title: %s", selected_catalog_title)
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Napiprojekt selected title: %s",
+                os.path.basename(movie_path),
+                selected_catalog_title,
+            )
         filmweb_link_url = response.get("filmweb_link_url")
         if isinstance(filmweb_link_url, str):
-            log.info("Napiprojekt result Filmweb link: %s", filmweb_link_url)
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Napiprojekt result Filmweb link: %s",
+                os.path.basename(movie_path),
+                filmweb_link_url,
+            )
         if filmweb_match and filmweb_match.filmweb_url:
-            log.info("Filmweb reference: %s", filmweb_match.filmweb_url)
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Filmweb reference: %s",
+                os.path.basename(movie_path),
+                filmweb_match.filmweb_url,
+            )
         if filmweb_titles and response.get("catalog_title_matcher") != "filmweb-link-v2":
             log.warning("Browser extension is outdated; reload it to apply Filmweb title and link matching")
         elif filmweb_match and response.get("filmweb_id_match") is True:
-            log.info("Napiprojekt result matches the Filmweb movie ID %s", filmweb_match.filmweb_id)
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Napiprojekt result matches the Filmweb movie ID %s",
+                os.path.basename(movie_path),
+                filmweb_match.filmweb_id,
+            )
         elif filmweb_match and response.get("filmweb_id_match") is False:
             log.warning(
                 "Napiprojekt result does not link to the Filmweb movie ID %s",

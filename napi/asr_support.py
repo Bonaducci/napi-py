@@ -1,4 +1,5 @@
 import atexit
+import ctypes
 import importlib
 import importlib.util
 import json
@@ -14,6 +15,8 @@ import threading
 from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from napi.catalog import get_video_year, parse_video_name
+from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 
 log = logging.getLogger(__name__)
@@ -42,6 +45,8 @@ ASR_GPU_BATCH_SIZES = {
     "large-v3-turbo": ((20, 32), (12, 16), (8, 8), (0, 4)),
 }
 GIBIBYTE = 1024**3
+ASR_MEMORY_PER_CONCURRENT_VIDEO_GIB = 16.0
+ASR_MIN_AVAILABLE_MEMORY_FOR_PARALLEL_WORKERS_GIB = 20.0
 TIMESTAMP_PATTERN = re.compile(
     r"(?m)^\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*" r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*$"
 )
@@ -49,6 +54,58 @@ _INFERENCE_LOCK = threading.Lock()
 _ASR_CACHE_LOCK = threading.Lock()
 _ASR_SAMPLE_CACHE: Dict[Tuple[str, int, int, str, str, bool], Tuple[set[Tuple[int, int]], str]] = {}
 _ASR_AC3_SOURCE_CACHE: OrderedDict[Tuple[str, int, int], Tuple[tempfile.TemporaryDirectory[str], str]] = OrderedDict()
+
+
+def _video_log_prefix(movie_path: str) -> str:
+    title, _, season, episode, _ = parse_video_name(movie_path)
+    year = get_video_year(movie_path)
+    if season is not None and episode is not None:
+        label = "{} S{:02d}E{:02d}".format(title, season, episode).strip()
+    elif year is not None:
+        label = "{} ({})".format(title, year).strip()
+    else:
+        label = title or os.path.splitext(os.path.basename(movie_path))[0]
+    return "{} | ".format(label)
+
+
+def available_system_memory_gib() -> Optional[float]:
+    if sys.platform == "win32":
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("memory_load", ctypes.c_ulong),
+                ("total_physical", ctypes.c_ulonglong),
+                ("available_physical", ctypes.c_ulonglong),
+                ("total_page_file", ctypes.c_ulonglong),
+                ("available_page_file", ctypes.c_ulonglong),
+                ("total_virtual", ctypes.c_ulonglong),
+                ("available_virtual", ctypes.c_ulonglong),
+                ("available_extended_virtual", ctypes.c_ulonglong),
+            ]
+
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(MemoryStatus)
+        try:
+            succeeded = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        except (AttributeError, OSError):
+            return None
+        return status.available_physical / GIBIBYTE if succeeded else None
+
+    try:
+        available_pages = os.sysconf("SC_AVPHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if available_pages <= 0 or page_size <= 0:
+        return None
+    return available_pages * page_size / GIBIBYTE
+
+
+def memory_limited_asr_video_concurrency(max_videos: int, available_memory_gib: Optional[float]) -> int:
+    if max_videos <= 1 or available_memory_gib is None:
+        return 1
+    return min(max_videos, max(1, int(available_memory_gib // ASR_MEMORY_PER_CONCURRENT_VIDEO_GIB)))
 
 
 def _audio_stream(movie_path: str, ffprobe: str) -> Optional[Tuple[int, Optional[str], float, str]]:
@@ -402,7 +459,9 @@ def transcribe_english_reference(
     save_audio: bool = False,
     sample_percentage: int = 100,
     refine_asr: bool = False,
+    progress_position: Optional[int] = None,
 ) -> Optional[str]:
+    prefix = _video_log_prefix(movie_path)
     if not 1 <= sample_percentage <= 100:
         raise ValueError("ASR sample percentage must be between 1 and 100")
     if engine not in ASR_ENGINES:
@@ -415,21 +474,23 @@ def transcribe_english_reference(
     ffmpeg = find_executable("ffmpeg")
     ffprobe = find_executable("ffprobe")
     if ffmpeg is None or ffprobe is None:
-        log.warning("ASR transcription needs ffmpeg and ffprobe")
+        log.warning("%sASR transcription needs ffmpeg and ffprobe", prefix)
         return None
 
     try:
         audio = _audio_stream(movie_path, ffprobe)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        log.warning("Could not inspect audio tracks for ASR: %s", error)
+        log.warning("%sCould not inspect audio tracks for ASR: %s", prefix, error)
         return None
     if audio is None:
-        log.warning("No audio track or readable duration is available for ASR transcription")
+        log.warning("%sNo audio track or readable duration is available for ASR transcription", prefix)
         return None
     stream_index, audio_language, duration, audio_codec = audio
     if audio_language is not None and audio_language != "en":
-        log.info(
-            "Skipping ASR timing reference for non-English audio (%s); translated words cannot be precisely aligned",
+        log.log(
+            PROGRESS_LEVEL,
+            "%sSkipping ASR timing reference for non-English audio (%s); translated words cannot be precisely aligned",
+            prefix,
             audio_language,
         )
         return None
@@ -469,14 +530,27 @@ def transcribe_english_reference(
 
         cuda_available, free_vram = _cuda_details()
         workers = min(ASR_MAX_WORKERS, len(windows))
+        available_memory_gib = available_system_memory_gib()
+        if available_memory_gib is None or available_memory_gib < ASR_MIN_AVAILABLE_MEMORY_FOR_PARALLEL_WORKERS_GIB:
+            if workers > 1:
+                log.log(
+                    PROGRESS_LEVEL,
+                    "%sUsing one ASR worker because available system memory is unknown or below 20 GiB",
+                    prefix,
+                )
+            workers = 1
         if cuda_available and (free_vram is None or free_vram < 20):
             workers = 1
-        threads = max(1, min(ASR_MAX_THREADS, (os.process_cpu_count() or os.cpu_count() or 1) // workers))
+        process_cpu_count = getattr(os, "process_cpu_count", None)
+        cpu_count = process_cpu_count() if process_cpu_count is not None else os.cpu_count()
+        threads = max(1, min(ASR_MAX_THREADS, (cpu_count or os.cpu_count() or 1) // workers))
         device = "cuda" if cuda_available else "cpu"
         compute_type = "float16" if cuda_available else ("int8" if engine == "stable-ts-fw" else "float32")
         batch_size = _gpu_batch_size(model, free_vram, workers) if cuda_available else 8
-        log.info(
-            "Sampling %d new %s-second chunks in phase %s (%d planned) with %s/%s on %s using %d parallel workers",
+        log.log(
+            PROGRESS_LEVEL,
+            "%sSampling %d new %s-second chunks in phase %s (%d planned) with %s/%s on %s using %d parallel workers",
+            prefix,
             len(windows),
             ASR_SAMPLE_SECONDS,
             phase,
@@ -487,7 +561,7 @@ def transcribe_english_reference(
             workers,
         )
         if cuda_available and engine != "stable-ts":
-            log.info("Using GPU batch size %d per ASR worker", batch_size)
+            log.log(PROGRESS_LEVEL, "%sUsing GPU batch size %d per ASR worker", prefix, batch_size)
 
         with tempfile.TemporaryDirectory(prefix="napi-asr-") as temporary_directory:
             chunk_paths = [
@@ -532,7 +606,11 @@ def transcribe_english_reference(
 
             try:
                 if audio_codec == "ac3":
-                    log.info("Repacking AC-3 stream before decoding to preserve valid frame boundaries")
+                    log.log(
+                        PROGRESS_LEVEL,
+                        "%sRepacking AC-3 stream before decoding to preserve valid frame boundaries",
+                        prefix,
+                    )
                     audio_input_path = _ac3_source_path(
                         ffmpeg,
                         movie_path,
@@ -548,7 +626,7 @@ def transcribe_english_reference(
                         output_path = _audio_sample_output_path(movie_path, phase, sample_start, sample_length)
                         os.makedirs(os.path.dirname(output_path), exist_ok=True)
                         shutil.copyfile(chunk_paths[index], output_path)
-                        log.info("Saved ASR audio sample: %s", output_path)
+                        log.log(PROGRESS_LEVEL, "%sSaved ASR audio sample: %s", prefix, output_path)
                 jobs_path = os.path.join(temporary_directory, "jobs.json")
                 result_path = os.path.join(temporary_directory, "result.json")
                 with open(jobs_path, "w", encoding="utf-8") as jobs_file:
@@ -586,19 +664,29 @@ def transcribe_english_reference(
                     "--output",
                     result_path,
                 ]
+                if progress_position is not None and sys.stderr.isatty():
+                    runner_command.extend(["--progress-position", str(max(0, progress_position))])
                 if refine_asr and engine == "stable-ts":
                     runner_command.append("--refine-asr")
 
                 def run_runner() -> None:
-                    subprocess.run(
-                        runner_command,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=runner_environment,
-                    )
+                    if "--progress-position" in runner_command:
+                        subprocess.run(
+                            runner_command,
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            env=runner_environment,
+                        )
+                    else:
+                        subprocess.run(
+                            runner_command,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=runner_environment,
+                        )
 
                 try:
                     run_runner()
@@ -606,7 +694,8 @@ def transcribe_english_reference(
                     if workers < 2:
                         raise
                     log.warning(
-                        "%s/%s ASR batch failed with %d workers; retrying its chunks serially",
+                        "%s%s/%s ASR batch failed with %d workers; retrying its chunks serially",
+                        prefix,
                         engine,
                         model,
                         workers,
@@ -630,7 +719,8 @@ def transcribe_english_reference(
                         if isinstance(job, dict)
                     )
                     log.warning(
-                        "%s/%s failed to transcribe %d of %d sampled audio chunks%s",
+                        "%s%s/%s failed to transcribe %d of %d sampled audio chunks%s",
+                        prefix,
                         engine,
                         model,
                         len(failed_jobs),
@@ -653,7 +743,7 @@ def transcribe_english_reference(
                     if isinstance(error, subprocess.CalledProcessError) and error.stderr
                     else str(error)
                 )
-                log.warning("%s/%s could not generate an English reference: %s", engine, model, detail)
+                log.warning("%s%s/%s could not generate an English reference: %s", prefix, engine, model, detail)
                 return None
 
     srt_entries = []
@@ -690,12 +780,14 @@ def transcribe_english_reference(
             total_sampled = len(cache_window_keys)
 
     if not srt_entries:
-        log.info("%s/%s found no speech in %d new audio samples", engine, model, len(windows))
+        log.log(PROGRESS_LEVEL, "%s%s/%s found no speech in %d new audio samples", prefix, engine, model, len(windows))
         return None
     if transcript == previous_transcript:
         return None
-    log.info(
-        "ASR produced %d new transcript cues from %d new chunks (%d unique chunks sampled)",
+    log.log(
+        PROGRESS_LEVEL,
+        "%sASR produced %d new transcript cues from %d new chunks (%d unique chunks sampled)",
+        prefix,
         len(srt_entries),
         len(windows),
         total_sampled,

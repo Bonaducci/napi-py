@@ -154,6 +154,8 @@ def _normalized_words(text: str) -> List[str]:
 def _is_english_text_reference(name: str) -> bool:
     if name.startswith(("asr:", "whisperx:")):
         return True
+    if name.startswith("embedded: OCR English "):
+        return True
     if not name.startswith("embedded:") or "image subtitle start times" in name:
         return False
     return bool({"english", "eng", "en"}.intersection(_normalized_words(name)))
@@ -560,7 +562,9 @@ def _translate_polish_candidate_locked(candidate: List[Cue]) -> Optional[List[Cu
 
 
 def _ocr_worker_count(concurrent_jobs: int) -> int:
-    cpu_count = os.process_cpu_count() or os.cpu_count() or 1
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    cpu_count = process_cpu_count() if process_cpu_count is not None else os.cpu_count()
+    cpu_count = cpu_count or os.cpu_count() or 1
     return max(1, min(50, cpu_count // max(1, concurrent_jobs)))
 
 
@@ -569,6 +573,7 @@ class OcrTrackBatch:
     directory: tempfile.TemporaryDirectory[str]
     sup_paths: Dict[int, str]
     sample_streams: Set[int] = field(default_factory=set)
+    english_streams: Set[int] = field(default_factory=set)
 
     def cleanup(self) -> None:
         self.directory.cleanup()
@@ -769,7 +774,8 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
                         stream_index,
                         stream_error,
                     )
-        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams)
+        english_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is True}
+        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams, english_streams)
     except BaseException:
         temporary_directory.cleanup()
         raise
@@ -860,7 +866,13 @@ def read_ocr_references(
         return []
     try:
         return [
-            ("embedded: OCR stream {}".format(stream_index), text)
+            (
+                "embedded: OCR {}stream {}".format(
+                    "English " if stream_index in extracted_tracks.english_streams else "",
+                    stream_index,
+                ),
+                text,
+            )
             for stream_index, text in _iter_ocr_references(movie_path, concurrent_jobs, extracted_tracks)
         ]
     finally:
@@ -1319,6 +1331,7 @@ def synchronize_subtitle_file(
     ocr_concurrency: int = 1,
     ocr_references: Optional[List[Tuple[str, str]]] = None,
     on_english_text_mismatch: Optional[Callable[[int], None]] = None,
+    on_alignment_source: Optional[Callable[[str], None]] = None,
 ) -> Optional[bool]:
     prefix = _video_log_prefix(movie_path)
     if language not in ("pol", "eng"):
@@ -1452,6 +1465,8 @@ def synchronize_subtitle_file(
 
         last_match_count, name, scale, offset, reference = max(transforms, key=lambda value: value[0])
         last_alignment = (name, reference)
+        if on_alignment_source is not None:
+            on_alignment_source(name)
         if abs(scale - 1.0) < 0.0001 and abs(offset) < 0.25:
             break
 

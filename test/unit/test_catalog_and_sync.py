@@ -160,7 +160,7 @@ def test_search_candidates_looks_up_episode_catalog_page(monkeypatch, caplog):
         "search_filmweb_match",
         lambda *_args, **_kwargs: catalog.FilmwebMatch(("Boardwalk Empire",), None, None),
     )
-    caplog.set_level(logging.INFO, logger="napi.catalog")
+    caplog.set_level(logging.DEBUG, logger="napi.catalog")
 
     candidates = search_candidates(movie_path, year=2003)
 
@@ -819,7 +819,7 @@ def test_sync_references_only_read_embedded_tracks(tmp_path, monkeypatch, caplog
 
     import napi.main as cli
 
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     english_references = [("embedded: English [eng]", "english subtitles")]
     monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: english_references)
     monkeypatch.setattr(
@@ -829,7 +829,7 @@ def test_sync_references_only_read_embedded_tracks(tmp_path, monkeypatch, caplog
     )
 
     assert cli._read_sync_references(str(tmp_path / "movie.mkv")) == english_references
-    assert "Using embedded English subtitle reference: embedded: English [eng]" in caplog.text
+    assert "Embedded English subtitle reference detected: embedded: English [eng]" in caplog.text
 
     non_english_references = [("embedded: pol", "polish subtitles")]
     monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: non_english_references)
@@ -869,6 +869,7 @@ def test_generate_asr_transcript_uses_selected_backend_and_sampling_hints(tmp_pa
                 "save_audio": True,
                 "sample_percentage": 100,
                 "refine_asr": False,
+                "progress_position": None,
             },
         )
     ]
@@ -929,7 +930,7 @@ def test_save_asr_audio_forces_a_sample_after_successful_embedded_alignment(tmp_
     monkeypatch.setattr(
         cli,
         "_generate_asr_transcript",
-        lambda _movie, _engine, _model, phase, _hints, save_asr_audio=False, sample_percentage=100, refine_asr=False: (
+        lambda _movie, _engine, _model, phase, _hints, save_asr_audio=False, sample_percentage=100, refine_asr=False, progress_position=None: (
             phases.append((phase, save_asr_audio)) or "1\n00:00:20,000 --> 00:00:21,000\nASR words\n"
         ),
     )
@@ -956,7 +957,15 @@ def test_asr_sync_expands_sampling_until_subtitle_is_verified(tmp_path, monkeypa
     phases = []
 
     def fake_transcribe(
-        _movie_path, engine, model, phase, hints, save_asr_audio=False, sample_percentage=100, refine_asr=False
+        _movie_path,
+        engine,
+        model,
+        phase,
+        hints,
+        save_asr_audio=False,
+        sample_percentage=100,
+        refine_asr=False,
+        progress_position=None,
     ):
         assert save_asr_audio
         assert (engine, model) == ("stable-ts", "large-v3")
@@ -1009,6 +1018,7 @@ def test_explicit_asr_sample_percentage_retries_all_phases_after_verification(tm
         save_asr_audio=False,
         sample_percentage=100,
         refine_asr=False,
+        progress_position=None,
     ):
         phases.append((phase, sample_percentage))
         return "1\n00:00:20,000 --> 00:00:21,000\nASR words\n"
@@ -1286,6 +1296,37 @@ def test_asr_sampling_uses_subtitle_hints_and_shifted_five_percent_passes():
     assert _sample_windows(901.0, "shifted") == [(15.0, 15.0), (315.0, 15.0), (615.0, 15.0)]
 
 
+@pytest.mark.parametrize(
+    ("max_videos", "available_memory_gib", "expected"),
+    [
+        (4, None, 1),
+        (4, 8.0, 1),
+        (4, 31.9, 1),
+        (4, 32.0, 2),
+        (4, 64.0, 4),
+        (1, 64.0, 1),
+    ],
+)
+def test_asr_video_concurrency_scales_with_available_memory(max_videos, available_memory_gib, expected):
+    from napi.asr_support import memory_limited_asr_video_concurrency
+
+    assert memory_limited_asr_video_concurrency(max_videos, available_memory_gib) == expected
+
+
+def test_available_system_memory_uses_available_pages(monkeypatch):
+    import napi.asr_support as support
+
+    monkeypatch.setattr(support.sys, "platform", "linux")
+    monkeypatch.setattr(
+        support.os,
+        "sysconf",
+        lambda name: {"SC_AVPHYS_PAGES": 1024, "SC_PAGE_SIZE": 4096}[name],
+        raising=False,
+    )
+
+    assert support.available_system_memory_gib() == pytest.approx(4 * 1024 * 1024 / support.GIBIBYTE)
+
+
 def test_automatic_asr_hint_sampling_covers_every_cue_timestamp():
     from napi.asr_support import _sample_windows
 
@@ -1545,7 +1586,13 @@ def test_asr_transcripts_merge_without_duplicate_overlapping_cues():
     assert merged == ("1\n00:00:10,000 --> 00:00:11,000\nSame words\n\n" "2\n00:00:20,000 --> 00:00:21,000\nSame words")
 
 
-def test_asr_chunk_extraction_uses_selected_engine_and_absolute_timestamps(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("available_memory_gib", "expected_workers"), [(24.0, 2), (8.0, 1), (None, 1)])
+def test_asr_chunk_extraction_uses_selected_engine_and_absolute_timestamps(
+    tmp_path,
+    monkeypatch,
+    available_memory_gib,
+    expected_workers,
+):
     import json
     import os
     import sys
@@ -1557,6 +1604,7 @@ def test_asr_chunk_extraction_uses_selected_engine_and_absolute_timestamps(tmp_p
     monkeypatch.setattr(support, "find_executable", lambda name: str(tmp_path / (name + ".exe")))
     monkeypatch.setattr(support, "_audio_stream", lambda *_args: (2, "en", 901.0, "ac3"))
     monkeypatch.setattr(support, "_cuda_details", lambda: (False, None))
+    monkeypatch.setattr(support, "available_system_memory_gib", lambda: available_memory_gib)
     monkeypatch.setattr(support, "_backend_available", lambda _engine: True)
 
     def fake_run(command, **_kwargs):
@@ -1607,7 +1655,7 @@ def test_asr_chunk_extraction_uses_selected_engine_and_absolute_timestamps(tmp_p
     assert runner_command[runner_command.index("--model") + 1] == "large-v3-turbo"
     assert runner_command[runner_command.index("--device") + 1] == "cpu"
     assert runner_command[runner_command.index("--batch-size") + 1] == "8"
-    assert int(runner_command[runner_command.index("--workers") + 1]) == 2
+    assert int(runner_command[runner_command.index("--workers") + 1]) == expected_workers
     assert sys.executable == runner_command[0]
     assert runner_environments[0]["PATH"].split(os.pathsep)[0] == str(tmp_path)
     refined_runner_command = next(command for command in commands if "--refine-asr" in command)
@@ -2248,6 +2296,52 @@ def test_ocr_sample_failure_retains_track_for_full_ocr(monkeypatch, tmp_path):
         tracks.cleanup()
 
 
+def test_ocr_reference_marks_explicit_english_bitmap_track(tmp_path, monkeypatch):
+    import tempfile
+
+    import napi.subtitle_sync as sync
+
+    track = sync.OcrTrackBatch(tempfile.TemporaryDirectory(), {}, english_streams={7})
+    monkeypatch.setattr(
+        sync,
+        "_iter_ocr_references",
+        lambda *_args: iter([(7, "1\n00:00:01,000 --> 00:00:02,000\nHello there\n")]),
+    )
+    try:
+        references = sync.read_ocr_references("A Nightmare on Elm Street (1984).mkv", extracted_tracks=track)
+    finally:
+        track.cleanup()
+
+    assert references[0][0] == "embedded: OCR English stream 7"
+
+
+def test_english_pgs_ocr_reference_prevents_unneeded_asr(tmp_path, monkeypatch):
+    import napi.main as cli
+
+    subtitle_path = tmp_path / "Nightmare.srt"
+    subtitle_path.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nCzesc\n\n" "2\n00:00:11,000 --> 00:00:12,000\nPrzyjacielu\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "cached_asr_reference", lambda *_args: None)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        cli,
+        "_generate_asr_transcript",
+        lambda *_args, **_kwargs: pytest.fail("English OCR reference should suppress ASR"),
+    )
+
+    result = cli._synchronize_subtitle_with_asr(
+        str(subtitle_path),
+        [("embedded: English (image subtitle start times)", "timestamps")],
+        "A Nightmare on Elm Street (1984).mkv",
+        "pol",
+        ocr_references=[("embedded: OCR English stream 7", "1\n00:00:01,000 --> 00:00:02,000\nHello\n")],
+    )
+
+    assert result is None
+
+
 def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
     import json
 
@@ -2753,9 +2847,11 @@ def test_batch_retries_alternatives_after_alignment_failure(tmp_path, monkeypatc
 @pytest.mark.parametrize("alass_succeeded", [True, False])
 def test_batch_alass_result_controls_verified_output_name(tmp_path, monkeypatch, alass_succeeded):
     import argparse
+    from concurrent.futures import ThreadPoolExecutor
 
     import napi.main as cli
 
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
     folder = tmp_path / "series"
     folder.mkdir()
     movie_path = folder / "Episode.S01E01.mkv"
@@ -3011,7 +3107,7 @@ def test_main_converts_mpl2_subtitles_before_saving(tmp_path, monkeypatch, caplo
     info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
     assert downloaded_languages == ["eng"]
     assert info_messages == [
-        "Downloading subs for The.Office.S01E01.mkv (hash: movie-hash)\n" "Title: The Office | Episode: S01E01"
+        "Downloading subs for The Office S01E01 (hash: movie-hash)\n" "Title: The Office | Episode: S01E01"
     ]
 
 
@@ -3113,6 +3209,7 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
         save_asr_audio=False,
         asr_samples=None,
         refine_asr=False,
+        announce=True,
     ):
         processed.append((movie_path, browser_catalog))
         if movie_path == str(first):
@@ -3159,11 +3256,14 @@ def test_cli_batch_recursively_resynchronizes_existing_and_processes_missing_vid
     assert sorted(item[0] for item in processed) == sorted([str(first), str(second)])
     assert all(item[1] is browser_instances[0] for item in processed)
     assert rechecked == [str(skipped), str(first), str(second)]
-    assert [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.INFO and record.getMessage().startswith("Processing existing")
-    ] == ["Processing existing subtitles for Episode 1.mkv\nTitle: Episode 1"]
+    start_messages = [
+        record.getMessage() for record in caplog.records if "Starting video processing" in record.getMessage()
+    ]
+    assert start_messages == [
+        "[1/3] Episode 1 | Starting video processing",
+        "[2/3] Episode 2 | Starting video processing",
+        "[3/3] Episode 3 | Starting video processing",
+    ]
 
 
 def test_cli_batch_ocr_runs_before_download_and_sync_waits_for_both(tmp_path, monkeypatch):
@@ -3324,13 +3424,15 @@ def test_cli_batch_runs_two_ocr_jobs_in_parallel(tmp_path, monkeypatch):
     assert maximum_active_ocr_jobs == 2
 
 
-def test_cli_batch_runs_synchronization_jobs_in_parallel(tmp_path, monkeypatch):
+def test_cli_batch_runs_synchronization_jobs_in_parallel(tmp_path, monkeypatch, caplog):
     import argparse
+    import logging
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, Lock
 
     import napi.main as cli
 
+    caplog.set_level(logging.INFO)
     movie_paths = [tmp_path / "Episode1.mkv", tmp_path / "Episode2.mkv"]
     for movie_path in movie_paths:
         movie_path.touch()
@@ -3369,12 +3471,17 @@ def test_cli_batch_runs_synchronization_jobs_in_parallel(tmp_path, monkeypatch):
             suffix=None,
             src=None,
             lang="pol",
-            debug=False,
+            debug=True,
         ),
     )
     monkeypatch.setattr(cli, "_collect_video_files", lambda _: [str(movie_path) for movie_path in movie_paths])
     monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
-    monkeypatch.setattr(cli, "read_reference_subtitles", lambda _: [("embedded: text stream", "reference cues")])
+    monkeypatch.setattr(cli, "available_system_memory_gib", lambda: 64.0)
+    monkeypatch.setattr(
+        cli,
+        "read_reference_subtitles",
+        lambda _: [("embedded: English text stream", "reference cues")],
+    )
     monkeypatch.setattr(cli, "synchronize_subtitle_file", fake_sync)
 
     with pytest.raises(SystemExit) as exit_info:
@@ -3382,6 +3489,11 @@ def test_cli_batch_runs_synchronization_jobs_in_parallel(tmp_path, monkeypatch):
 
     assert exit_info.value.code == cli.EXIT_CODE_OK
     assert maximum_active_sync_jobs == 2
+    batch_logs = [record.message for record in caplog.records if "Starting video processing" in record.message]
+    completion_logs = [record.message for record in caplog.records if "Completed:" in record.message]
+    assert batch_logs == ["[1/2] Episode1 | Starting video processing", "[2/2] Episode2 | Starting video processing"]
+    assert [message.split(" | ", 1)[0] for message in completion_logs] == ["[1/2] Episode1", "[2/2] Episode2"]
+    assert all("verified" in message and "English text stream" in message for message in completion_logs)
 
 
 def test_cli_batch_synchronizes_with_process_workers(tmp_path, monkeypatch):
@@ -3833,7 +3945,7 @@ def test_cli_update_skips_normal_outputs_and_schedules_missing_and_intermediate(
         (str(missing), None),
     ]
     assert "Run summary:" in caplog.text
-    assert "SKIPPED:" in caplog.text
+    assert "Run summary: 1 skipped, 1 verified" in caplog.text
 
 
 def test_cli_update_downloads_missing_subtitle_for_single_video(tmp_path, monkeypatch):
@@ -3878,9 +3990,11 @@ def test_cli_update_downloads_missing_subtitle_for_single_video(tmp_path, monkey
 
 def test_update_pipeline_retries_intermediate_and_promotes_verified_output(tmp_path, monkeypatch):
     import argparse
+    from concurrent.futures import ThreadPoolExecutor
 
     import napi.main as cli
 
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
     movie_path = tmp_path / "Episode.mkv"
     movie_path.touch()
     final_path = movie_path.with_suffix(".srt")
@@ -3944,6 +4058,61 @@ def test_batch_interrupt_cancels_queued_futures_and_stops_submissions(monkeypatc
 
     assert future.cancelled()
     assert executor.shutdown_calls == [(False, True)]
+
+
+def test_batch_executor_context_does_not_wait_after_interrupt():
+    import napi.main as cli
+
+    class FakeExecutor:
+        def __init__(self):
+            self.shutdown_calls = []
+
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            self.shutdown_calls.append((wait, cancel_futures))
+
+    executor = FakeExecutor()
+    context = cli._InterruptibleExecutor(executor)
+    context.shutdown(wait=False, cancel_futures=True)
+    context.__exit__(None, None, None)
+
+    assert executor.shutdown_calls == [(False, True)]
+
+
+def test_batch_executor_context_cancels_when_keyboard_interrupt_escapes():
+    import napi.main as cli
+
+    class FakeExecutor:
+        def __init__(self):
+            self.shutdown_calls = []
+
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            self.shutdown_calls.append((wait, cancel_futures))
+
+    executor = FakeExecutor()
+    context = cli._InterruptibleExecutor(executor)
+    context.__exit__(KeyboardInterrupt, None, None)
+
+    assert executor.shutdown_calls == [(False, True)]
+
+
+def test_completion_details_include_asr_alass_after_ocr_alignment():
+    import argparse
+
+    import napi.main as cli
+
+    job = cli._BatchPipelineJob("Movie.mkv", "Movie.srt", None, "Movie.srt")
+    job.alignment_succeeded = True
+    job.alignment_source = "embedded: OCR English stream 3"
+    job.references = [("asr: stable-ts large-v3", "ASR cues")]
+    job.alass_applied = True
+
+    assert cli._completion_sync_details(
+        job,
+        argparse.Namespace(asr_engine="stable-ts", asr_model="large-v3"),
+    ) == (
+        "embedded English bitmap subtitle + ASR stable-ts large-v3",
+        "OCR; Alass timing refinement",
+    )
 
 
 def test_cli_selects_progress_or_debug_logging_level(monkeypatch, tmp_path):
@@ -4292,7 +4461,7 @@ def test_browser_catalog_passes_specific_page_to_extension(caplog):
 
     catalog = NapiprojektBrowserCatalog()
     catalog._bridge = FakeBridge()
-    caplog.set_level(logging.INFO, logger="napi.browser_catalog")
+    caplog.set_level(logging.DEBUG, logger="napi.browser_catalog")
     assert catalog.search_candidates("Series S01E01.mkv", catalog_url=catalog_url) == []
     assert jobs[0]["catalog_url"] == catalog_url
     assert "Using Napiprojekt catalog page: {}".format(catalog_url) in caplog.text
@@ -4333,7 +4502,7 @@ def test_browser_catalog_logs_automatically_selected_page(monkeypatch, caplog):
             "https://www.filmweb.pl/film/Podst%C4%99pna+gra-2011-640023",
         ),
     )
-    caplog.set_level(logging.INFO, logger="napi.browser_catalog")
+    caplog.set_level(logging.DEBUG, logger="napi.browser_catalog")
 
     assert catalog.search_candidates("White Vengeance 2011.mkv") == []
     assert "Using Napiprojekt catalog page: {}".format(catalog_url) in caplog.text

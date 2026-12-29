@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import wave
 import warnings
@@ -221,6 +222,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--batch-size", type=int, required=True)
     parser.add_argument("--workers", type=int, required=True)
+    parser.add_argument("--progress-position", type=int, default=None)
     parser.add_argument("--refine-asr", action="store_true")
     parser.add_argument("--jobs", required=True)
     parser.add_argument("--output", required=True)
@@ -236,7 +238,23 @@ def main() -> None:
     failures = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
         futures = {executor.submit(_worker_transcribe, job, args): job for job in jobs}
-        for future in as_completed(futures):
+        completed_futures = as_completed(futures)
+        if args.progress_position is not None and sys.stderr.isatty():
+            try:
+                from tqdm import tqdm  # type: ignore[import-untyped]
+
+                completed_futures = tqdm(
+                    completed_futures,
+                    total=len(futures),
+                    desc="ASR",
+                    unit="chunk",
+                    position=args.progress_position,
+                    leave=False,
+                    dynamic_ncols=True,
+                )
+            except ImportError:
+                pass
+        for future in completed_futures:
             job = futures[future]
             try:
                 segments.extend(future.result())

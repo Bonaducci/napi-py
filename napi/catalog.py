@@ -12,6 +12,7 @@ from urllib import parse, request
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
+from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 
 NAPIPROJEKT_ROOT = "https://www.napiprojekt.pl"
@@ -381,8 +382,10 @@ def search_filmweb_match(movie_path: str, year: Optional[int] = None) -> Filmweb
             fallback = candidate_match
             break
 
-    log.info(
-        "Filmweb matched Napiprojekt search title: %s%s",
+    log.log(
+        PROGRESS_LEVEL,
+        "%s | Filmweb matched Napiprojekt search title: %s%s",
+        os.path.basename(movie_path),
         ", ".join(fallback.titles) if fallback else "",
         " (Filmweb ID: {})".format(fallback.filmweb_id) if fallback and fallback.filmweb_id else "",
     )
@@ -600,7 +603,12 @@ def search_candidates(
     else:
         page_url = _find_catalog_page(movie_path, year=year)
 
-    log.info("Using Napiprojekt catalog page: %s", page_url)
+    log.log(
+        PROGRESS_LEVEL,
+        "%s | Using Napiprojekt catalog page: %s",
+        os.path.basename(movie_path),
+        page_url,
+    )
     html = _download(page_url).decode("utf-8", errors="replace")
     candidates = _catalog_candidates(html)
     return rank_candidates(candidates)
