@@ -874,15 +874,14 @@ def _synchronize_subtitle_with_asr(
     english_subtitle_available = any(
         name.startswith("embedded:") and _is_english_reference(name) for name, _ in available_references
     )
-    if alignment is not None and refine_asr:
+    if refine_asr and (alignment is None or not english_subtitle_available):
         log.log(
             PROGRESS_LEVEL,
-            "%s | Sampling ASR to provide Alass with an audio-aligned reference",
+            "%s | Sampling ASR as an Alass fallback after built-in text or OCR matching was unavailable",
             _video_label(movie_path),
         )
-    if alignment is not None and not (save_extracted or save_asr_audio or refine_asr) and asr_samples is None:
-        return alignment
-    if english_subtitle_available and not (save_extracted or save_asr_audio or refine_asr) and asr_samples is None:
+    explicit_asr_request = save_extracted or save_asr_audio or asr_samples is not None
+    if alignment is not None and not explicit_asr_request and (not refine_asr or english_subtitle_available):
         return alignment
 
     subtitle_hints = _subtitle_hint_cues(subtitle_path)
@@ -957,27 +956,34 @@ def _find_alass_executable() -> Optional[str]:
     )
 
 
+def _select_alass_reference(references: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
+    priorities = (
+        lambda name: name.startswith("embedded:")
+        and not name.startswith("embedded: OCR ")
+        and "image subtitle start times" not in name
+        and _is_english_reference(name),
+        lambda name: name.startswith("embedded: OCR ") and _is_english_reference(name),
+        lambda name: name.startswith(("asr:", "whisperx:")),
+    )
+    for matches in priorities:
+        reference = next(
+            ((name, text) for name, text in references if matches(name) and parse_subtitles(text)),
+            None,
+        )
+        if reference is not None:
+            return reference
+    return None
+
+
 def _try_alass_alignment(
     movie_path: str,
     subtitle_path: str,
     references: List[Tuple[str, str]],
     content_verified: bool = False,
 ) -> bool:
-    reference = next(
-        ((name, text) for name, text in references if name.startswith(("asr:", "whisperx:")) and parse_subtitles(text)),
-        None,
-    )
+    reference = _select_alass_reference(references)
     if reference is None:
-        reference = next(
-            (
-                (name, text)
-                for name, text in references
-                if name.startswith("embedded:") and _is_english_reference(name) and parse_subtitles(text)
-            ),
-            None,
-        )
-    if reference is None:
-        logging.getLogger().warning("No usable ASR or embedded English reference is available for alass")
+        logging.getLogger().warning("No usable embedded text, OCR, or ASR English reference is available for alass")
         return False
     reference_name, transcript = reference
     executable = _find_alass_executable()
@@ -1188,6 +1194,7 @@ class _BatchPipelineJob:
     finalized: bool = False
     retry_intermediate: bool = False
     alass_applied: bool = False
+    alass_reference: Optional[str] = None
     position: int = 0
     total: int = 0
     alignment_source: Optional[str] = None
@@ -1269,15 +1276,11 @@ def _finalize_downloaded_subtitle(job: _BatchPipelineJob) -> bool:
 def _completion_sync_details(job: _BatchPipelineJob, args: argparse.Namespace) -> Tuple[str, str]:
     references = (job.references or []) + (job.ocr_references or [])
     selected = job.alignment_source
-    alass_reference = (
-        next((name for name, _ in references if name.startswith(("asr:", "whisperx:"))), None)
-        if job.alass_applied
-        else None
-    )
+    alass_reference = job.alass_reference if job.alass_applied else None
 
     def details(source: str, method: str, source_is_asr: bool = False) -> Tuple[str, str]:
         if job.alass_applied:
-            if alass_reference is not None and not source_is_asr:
+            if alass_reference is not None and alass_reference.startswith(("asr:", "whisperx:")) and not source_is_asr:
                 source += " + ASR {}".format(alass_reference.partition(":")[2].strip())
             method += "; Alass timing refinement"
         return source, method
@@ -1577,10 +1580,15 @@ def _process_batch_pipeline(
                                                 refine_asr=getattr(args, "alass", False),
                                             )
                                         if getattr(args, "alass", False):
+                                            alass_references = (job.references or []) + (job.ocr_references or [])
+                                            selected_alass_reference = _select_alass_reference(alass_references)
+                                            job.alass_reference = (
+                                                selected_alass_reference[0] if selected_alass_reference else None
+                                            )
                                             job.alass_applied = _try_alass_alignment(
                                                 job.movie_path,
                                                 job.subtitle_path,
-                                                job.references or [],
+                                                alass_references,
                                                 content_verified=job.alignment_succeeded,
                                             )
                                             job.alignment_succeeded = job.alignment_succeeded and job.alass_applied

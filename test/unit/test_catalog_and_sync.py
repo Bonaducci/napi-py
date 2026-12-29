@@ -663,6 +663,52 @@ Closing line
     assert "00:00:10,000 --> 00:00:11,000" in subtitle_path.read_text(encoding="utf-8")
 
 
+def test_sync_prefers_embedded_text_over_ocr_and_asr(tmp_path):
+    import napi.subtitle_sync as sync
+
+    subtitle_path = tmp_path / "candidate.srt"
+    candidate = (
+        "1\n00:00:30,000 --> 00:00:31,000\nHello there\n\n"
+        "2\n00:00:40,000 --> 00:00:41,000\nHow are you\n\n"
+        "3\n00:00:50,000 --> 00:00:51,000\nGood morning\n\n"
+        "4\n00:01:00,000 --> 00:01:01,000\nSee you later\n"
+    )
+    embedded_text = (
+        "1\n00:00:10,000 --> 00:00:11,000\nHello there\n\n"
+        "2\n00:00:20,000 --> 00:00:21,000\nHow are you\n\n"
+        "3\n00:00:30,000 --> 00:00:31,000\nGood morning\n\n"
+        "4\n00:00:40,000 --> 00:00:41,000\nSee you later\n"
+    )
+    ocr_text = (
+        "1\n00:00:05,000 --> 00:00:06,000\nHello there\n\n"
+        "2\n00:00:15,000 --> 00:00:16,000\nHow are you\n\n"
+        "3\n00:00:25,000 --> 00:00:26,000\nGood morning\n\n"
+        "4\n00:00:35,000 --> 00:00:36,000\nSee you later\n"
+    )
+    asr_text = (
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there\n\n"
+        "2\n00:00:11,000 --> 00:00:12,000\nHow are you\n\n"
+        "3\n00:00:21,000 --> 00:00:22,000\nGood morning\n\n"
+        "4\n00:00:31,000 --> 00:00:32,000\nSee you later\n"
+    )
+    subtitle_path.write_text(candidate, encoding="utf-8")
+    selected_sources = []
+
+    assert sync.synchronize_subtitle_file(
+        str(subtitle_path),
+        [
+            ("asr: stable-ts large-v3", asr_text),
+            ("embedded: OCR English stream 3", ocr_text),
+            ("embedded: English [eng]", embedded_text),
+        ],
+        language="eng",
+        on_alignment_source=selected_sources.append,
+    )
+
+    assert selected_sources[0] == "embedded: English [eng]"
+    assert "00:00:10,000 --> 00:00:11,000" in subtitle_path.read_text(encoding="utf-8")
+
+
 def test_sync_matches_split_and_merged_cues_by_words():
     from napi.subtitle_sync import _estimate_transform
 
@@ -2315,7 +2361,7 @@ def test_ocr_reference_marks_explicit_english_bitmap_track(tmp_path, monkeypatch
     assert references[0][0] == "embedded: OCR English stream 7"
 
 
-def test_english_pgs_ocr_reference_prevents_unneeded_asr(tmp_path, monkeypatch):
+def test_english_pgs_ocr_reference_prevents_asr_when_it_synchronizes(tmp_path, monkeypatch):
     import napi.main as cli
 
     subtitle_path = tmp_path / "Nightmare.srt"
@@ -2324,7 +2370,7 @@ def test_english_pgs_ocr_reference_prevents_unneeded_asr(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setattr(cli, "cached_asr_reference", lambda *_args: None)
-    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         cli,
         "_generate_asr_transcript",
@@ -2339,7 +2385,38 @@ def test_english_pgs_ocr_reference_prevents_unneeded_asr(tmp_path, monkeypatch):
         ocr_references=[("embedded: OCR English stream 7", "1\n00:00:01,000 --> 00:00:02,000\nHello\n")],
     )
 
-    assert result is None
+    assert result is True
+
+
+def test_asr_is_used_after_embedded_text_and_ocr_references_fail(tmp_path, monkeypatch):
+    import napi.main as cli
+
+    subtitle_path = tmp_path / "Nightmare.srt"
+    subtitle_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+    sync_results = iter((None, True))
+    asr_calls = []
+    monkeypatch.setattr(cli, "cached_asr_reference", lambda *_args: None)
+    monkeypatch.setattr(
+        cli,
+        "synchronize_subtitle_file",
+        lambda *_args, **_kwargs: next(sync_results),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_generate_asr_transcript",
+        lambda *_args, **_kwargs: (asr_calls.append(True) or "1\n00:00:01,000 --> 00:00:02,000\nHello\n"),
+    )
+
+    result = cli._synchronize_subtitle_with_asr(
+        str(subtitle_path),
+        [("embedded: English [eng]", "1\n00:00:01,000 --> 00:00:02,000\nHello\n")],
+        "A Nightmare on Elm Street (1984).mkv",
+        "eng",
+        ocr_references=[("embedded: OCR English stream 7", "1\n00:00:01,000 --> 00:00:02,000\nHello\n")],
+    )
+
+    assert result is True
+    assert asr_calls == [True]
 
 
 def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
@@ -2700,13 +2777,15 @@ def test_alternate_catalog_sources_continue_until_alignment_succeeds(tmp_path, m
     assert preserved_path.read_text(encoding="utf-8") == current_subtitle
 
 
-def test_alass_prefers_asr_reference_and_adjusts_subtitle_timing(tmp_path, monkeypatch):
+def test_alass_prefers_embedded_text_then_ocr_then_asr(tmp_path, monkeypatch):
     import napi.main as cli
 
     movie_path = tmp_path / "Episode.mkv"
     subtitle_path = tmp_path / "Episode.processing.srt"
     subtitle_path.write_text("1\n00:00:20,000 --> 00:00:21,000\nPolish cue\n", encoding="utf-8")
     reference = "1\n00:00:10,000 --> 00:00:11,000\nEnglish transcript\n"
+    embedded_reference = "1\n00:00:02,000 --> 00:00:03,000\nEmbedded English\n"
+    ocr_reference = "1\n00:00:05,000 --> 00:00:06,000\nOCR English\n"
     commands = []
     reference_texts = []
 
@@ -2731,17 +2810,36 @@ def test_alass_prefers_asr_reference_and_adjusts_subtitle_timing(tmp_path, monke
         str(movie_path),
         str(subtitle_path),
         [
-            ("embedded: English [eng]", "1\n00:00:01,000 --> 00:00:02,000\nEmbedded words\n"),
             ("asr: stable-ts large-v3", reference),
+            ("embedded: OCR English stream 3", ocr_reference),
+            ("embedded: English [eng]", embedded_reference),
         ],
     )
 
     assert cli.path.basename(commands[0][1]).startswith(".napi-alass-reference-")
     assert commands[0][2] == str(subtitle_path)
-    assert reference in reference_texts[0]
+    assert embedded_reference in reference_texts[0]
+    assert ocr_reference not in reference_texts[0]
+    assert reference not in reference_texts[0]
     assert subtitle_path.read_bytes().startswith(b"\xef\xbb\xbf")
     assert subtitle_path.read_text(encoding="utf-8-sig") == "1\n00:00:10,000 --> 00:00:11,000\nPolish cue\n"
     assert not list(tmp_path.glob(".napi-alass-*"))
+
+    subtitle_path.write_text("1\n00:00:20,000 --> 00:00:21,000\nPolish cue\n", encoding="utf-8")
+    assert cli._try_alass_alignment(
+        str(movie_path),
+        str(subtitle_path),
+        [
+            ("asr: stable-ts large-v3", reference),
+            ("embedded: OCR English stream 3", ocr_reference),
+        ],
+    )
+    assert ocr_reference in reference_texts[1]
+    assert reference not in reference_texts[1]
+
+    subtitle_path.write_text("1\n00:00:20,000 --> 00:00:21,000\nPolish cue\n", encoding="utf-8")
+    assert cli._try_alass_alignment(str(movie_path), str(subtitle_path), [("asr: stable-ts large-v3", reference)])
+    assert reference in reference_texts[2]
     assert not cli._try_alass_alignment(str(movie_path), str(subtitle_path), [])
 
 
@@ -4095,7 +4193,7 @@ def test_batch_executor_context_cancels_when_keyboard_interrupt_escapes():
     assert executor.shutdown_calls == [(False, True)]
 
 
-def test_completion_details_include_asr_alass_after_ocr_alignment():
+def test_completion_details_report_the_reference_used_by_alass():
     import argparse
 
     import napi.main as cli
@@ -4103,14 +4201,15 @@ def test_completion_details_include_asr_alass_after_ocr_alignment():
     job = cli._BatchPipelineJob("Movie.mkv", "Movie.srt", None, "Movie.srt")
     job.alignment_succeeded = True
     job.alignment_source = "embedded: OCR English stream 3"
-    job.references = [("asr: stable-ts large-v3", "ASR cues")]
+    job.ocr_references = [("embedded: OCR English stream 3", "OCR cues")]
     job.alass_applied = True
+    job.alass_reference = "embedded: OCR English stream 3"
 
     assert cli._completion_sync_details(
         job,
         argparse.Namespace(asr_engine="stable-ts", asr_model="large-v3"),
     ) == (
-        "embedded English bitmap subtitle + ASR stable-ts large-v3",
+        "embedded English bitmap subtitle",
         "OCR; Alass timing refinement",
     )
 

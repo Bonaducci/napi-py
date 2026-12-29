@@ -1404,13 +1404,18 @@ def synchronize_subtitle_file(
 
     for _ in range(8):
         transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
-        transcript_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        embedded_text_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         ocr_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
+        asr_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         embedded_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         other_transforms: List[Tuple[int, str, float, float, List[Cue]]] = []
         for name, reference in parsed_references:
             is_ocr_reference = name.startswith("embedded: OCR ")
             is_transcript_reference = _is_english_text_reference(name)
+            is_asr_reference = name.startswith(("asr:", "whisperx:"))
+            is_embedded_text_reference = (
+                name.startswith("embedded:") and not is_ocr_reference and "image subtitle start times" not in name
+            )
             alignment_candidate = (
                 working_translated_candidate
                 if (is_ocr_reference or is_transcript_reference) and working_translated_candidate is not None
@@ -1446,17 +1451,20 @@ def synchronize_subtitle_file(
                 required_fraction = 0.05 if is_ocr_reference else 0.08 if is_transcript_reference else 0.1
                 required_matches = min(reference_size, max(3, int(reference_size * required_fraction)))
                 result = (transform[2], name, transform[0], transform[1], reference)
-                if is_transcript_reference and transform[2] >= required_matches:
-                    transcript_transforms.append(result)
+                if is_embedded_text_reference and transform[2] >= required_matches:
+                    embedded_text_transforms.append(result)
                 elif is_ocr_reference and transform[2] >= required_matches:
                     ocr_transforms.append(result)
+                elif is_asr_reference and transform[2] >= required_matches:
+                    asr_transforms.append(result)
                 elif name.startswith("embedded: ") and transform[2] >= required_matches:
                     embedded_transforms.append(result)
                 else:
                     other_transforms.append(result)
         transforms = (
-            transcript_transforms
+            embedded_text_transforms
             or ocr_transforms
+            or asr_transforms
             or embedded_transforms
             or (other_transforms if total_scale == 1.0 and total_offset == 0.0 else [])
         )
