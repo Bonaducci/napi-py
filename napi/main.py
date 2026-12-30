@@ -56,6 +56,7 @@ from napi.subtitle_format import (
 from napi.subtitle_sync import (
     OcrTrackBatch,
     append_signature,
+    extract_embedded_subtitle_for_language,
     extract_embedded_subtitles,
     extract_ocr_tracks,
     read_ocr_references,
@@ -179,7 +180,7 @@ def _parse_args() -> argparse.Namespace:
         "--lang",
         choices=("pol", "eng"),
         default="pol",
-        help="Subtitle language to download/use for alignment (default: pol)",
+        help="Prefer embedded subtitles in this language, then download/use it for alignment (default: pol)",
     )
     parser.add_argument(
         "--save-extracted",
@@ -1729,6 +1730,46 @@ def _process_batch_pipeline(
     summary: Optional[List[Tuple[str, str]]] = None,
 ) -> int:
     log = logging.getLogger()
+    if (
+        getattr(args, "src", None) is None
+        and not getattr(args, "hash", None)
+        and not getattr(args, "catalog_url", None)
+    ):
+        remaining_video_jobs = []
+        for movie_path, existing_subtitle_path in video_jobs:
+            if existing_subtitle_path is None:
+                target_override = getattr(args, "target", None)
+                language = getattr(args, "lang", "pol")
+                target_path = path.abspath(
+                    target_override
+                    or get_target_path_for_subtitle(
+                        movie_path,
+                        subdir=getattr(args, "subdir", False),
+                        suffix=getattr(args, "suffix", None),
+                    )
+                )
+                if extract_embedded_subtitle_for_language(
+                    movie_path,
+                    language,
+                    target_path,
+                ):
+                    if getattr(args, "fix_durations", True) and not getattr(args, "no_sync", False):
+                        _normalize_downloaded_subtitle_durations(movie_path, target_path)
+                    signature = getattr(args, "signature", None)
+                    if signature and append_signature(target_path, signature):
+                        log.log(PROGRESS_LEVEL, "Appended subtitle signature")
+                    log.log(
+                        PROGRESS_LEVEL,
+                        "%s | Using embedded %s subtitle; skipping Napiprojekt download",
+                        _video_label(movie_path),
+                        "Polish" if language == "pol" else "English",
+                    )
+                    if summary is not None:
+                        summary.append(("EXTRACTED", target_path))
+                    continue
+            remaining_video_jobs.append((movie_path, existing_subtitle_path))
+        video_jobs = remaining_video_jobs
+
     download_count = sum(existing_subtitle_path is None for _, existing_subtitle_path in video_jobs)
     download_workers = max(1, min(MAX_PARALLEL_DOWNLOADS, download_count))
     exit_code = EXIT_CODE_OK

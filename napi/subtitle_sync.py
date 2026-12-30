@@ -602,6 +602,7 @@ class OcrTrackBatch:
     sup_paths: Dict[int, str]
     sample_streams: Set[int] = field(default_factory=set)
     english_streams: Set[int] = field(default_factory=set)
+    ocr_language: str = "en"
 
     def cleanup(self) -> None:
         self.directory.cleanup()
@@ -627,19 +628,36 @@ def _pgsrip_python(movie_path: Optional[str] = None) -> str:
     return sys.executable
 
 
-def _is_english_track(stream: Dict) -> Optional[bool]:
+def _is_language_track(stream: Dict, expected_language: str) -> Optional[bool]:
+    language_tags = {
+        "eng": {"en", "eng", "english"},
+        "pol": {"pl", "pol", "polish", "polski"},
+    }
+    language_titles = {
+        "eng": r"(?<![a-z])(?:eng|english)(?![a-z])",
+        "pol": r"(?<![a-z])(?:pol|polish|polski|polska|polskie)(?![a-z])",
+    }
+    if expected_language not in language_tags:
+        raise ValueError("Unsupported subtitle language: {}".format(expected_language))
     tags = stream.get("tags") or {}
     language = str(tags.get("language") or "").strip().casefold().replace("_", "-")
     primary_language = language.split("-", 1)[0]
-    if primary_language in ("en", "eng") or language == "english":
+    if primary_language in language_tags[expected_language]:
         return True
     if language and language not in UNKNOWN_TRACK_LANGUAGES:
         return False
 
     title = str(tags.get("title") or "").casefold()
-    if re.search(r"(?<![a-z])(?:eng|english)(?![a-z])", title):
+    if re.search(language_titles[expected_language], title):
         return True
+    for other_language, pattern in language_titles.items():
+        if other_language != expected_language and re.search(pattern, title):
+            return False
     return None
+
+
+def _is_english_track(stream: Dict) -> Optional[bool]:
+    return _is_language_track(stream, "eng")
 
 
 def _sample_is_clearly_non_english(text: str) -> bool:
@@ -689,7 +707,13 @@ def _sample_ocr_tracks(movie_path: str, extracted_tracks: OcrTrackBatch, pgsrip_
         return {}
 
 
-def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
+def extract_ocr_tracks(
+    movie_path: str,
+    language: str = "eng",
+    stream_indices: Optional[Set[int]] = None,
+) -> Optional[OcrTrackBatch]:
+    if language not in ("eng", "pol"):
+        raise ValueError("Unsupported subtitle language: {}".format(language))
     prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
     ffmpeg = find_executable("ffmpeg")
@@ -733,13 +757,27 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
     if not pgs_streams:
         return None
 
-    english_tracks = {stream["index"] for stream in pgs_streams if _is_english_track(stream) is True}
-    if english_tracks:
-        selected_streams = [stream for stream in pgs_streams if _is_english_track(stream) is not False]
-        sample_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is None}
+    ocr_language = "en" if language == "eng" else "pl"
+    if stream_indices is not None:
+        selected_streams = [
+            stream
+            for stream in pgs_streams
+            if stream["index"] in stream_indices and _is_language_track(stream, language) is True
+        ]
+        sample_streams = set()
+    elif language == "eng":
+        english_tracks = {stream["index"] for stream in pgs_streams if _is_english_track(stream) is True}
+        if english_tracks:
+            selected_streams = [stream for stream in pgs_streams if _is_english_track(stream) is not False]
+            sample_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is None}
+        else:
+            selected_streams = pgs_streams
+            sample_streams = {stream["index"] for stream in selected_streams}
     else:
-        selected_streams = pgs_streams
-        sample_streams = {stream["index"] for stream in selected_streams}
+        selected_streams = [stream for stream in pgs_streams if _is_language_track(stream, language) is True]
+        sample_streams = set()
+    if not selected_streams:
+        return None
     skipped_stream_count = len(pgs_streams) - len(selected_streams)
     if skipped_stream_count:
         log.log(
@@ -752,7 +790,9 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
     temporary_directory = tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-")
     try:
         sup_paths = {
-            stream["index"]: os.path.join(temporary_directory.name, "stream-{}.en.sup".format(stream["index"]))
+            stream["index"]: os.path.join(
+                temporary_directory.name, "stream-{}.{}.sup".format(stream["index"], ocr_language)
+            )
             for stream in selected_streams
         }
         extraction_command = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-v", "error", "-i", movie_path]
@@ -803,7 +843,7 @@ def extract_ocr_tracks(movie_path: str) -> Optional[OcrTrackBatch]:
                         stream_error,
                     )
         english_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is True}
-        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams, english_streams)
+        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams, english_streams, ocr_language)
     except BaseException:
         temporary_directory.cleanup()
         raise
@@ -840,7 +880,7 @@ def _iter_ocr_references(
                     "napi.pgsrip_runner",
                     "rip",
                     "--language",
-                    "en",
+                    extracted_tracks.ocr_language,
                     "--workers",
                     str(_ocr_worker_count(concurrent_jobs)),
                     "--engine",
@@ -1164,12 +1204,14 @@ def save_extracted_subtitle(
     track_number: int,
     suffix_prefix: Optional[str] = "eng",
     overwrite: bool = False,
+    language_label: str = "English",
+    target_path: Optional[str] = None,
 ) -> bool:
     if suffix_prefix is None:
         suffix = None if track_number == 1 else str(track_number)
     else:
         suffix = suffix_prefix if track_number == 1 else "{}.{}".format(suffix_prefix, track_number)
-    target_path = get_target_path_for_subtitle(movie_path, subdir=subdir, suffix=suffix)
+    target_path = target_path or get_target_path_for_subtitle(movie_path, subdir=subdir, suffix=suffix)
     prefix = _video_log_prefix(movie_path)
     try:
         directory = os.path.dirname(target_path)
@@ -1183,7 +1225,13 @@ def save_extracted_subtitle(
                 normalized_text = normalize_ocr_subtitle_markup(text)
                 with open(target_path, "w", encoding="utf-8-sig", newline="\n") as subtitle_file:
                     subtitle_file.write(normalized_text)
-                log.log(PROGRESS_LEVEL, "%sUpdated extracted English subtitle to %s", prefix, target_path)
+                log.log(
+                    PROGRESS_LEVEL,
+                    "%sUpdated extracted %s subtitle to %s",
+                    prefix,
+                    language_label,
+                    target_path,
+                )
                 return bool(normalized_text.strip())
             with open(target_path, "r", encoding="utf-8-sig") as subtitle_file:
                 existing_text = subtitle_file.read()
@@ -1199,10 +1247,10 @@ def save_extracted_subtitle(
             return False
         return bool(normalized_text.strip())
     except OSError as error:
-        log.warning("%sCould not save extracted English subtitle %s: %s", prefix, target_path, error)
+        log.warning("%sCould not save extracted %s subtitle %s: %s", prefix, language_label, target_path, error)
         return False
     else:
-        log.log(PROGRESS_LEVEL, "%sSaved extracted English subtitle to %s", prefix, target_path)
+        log.log(PROGRESS_LEVEL, "%sSaved extracted %s subtitle to %s", prefix, language_label, target_path)
         return bool(text.strip())
 
 
@@ -1355,6 +1403,128 @@ def read_reference_subtitles(
             )
         ]
     return embedded + _read_sidecar(movie_path)
+
+
+def extract_embedded_subtitle_for_language(
+    movie_path: str,
+    language: str,
+    target_path: str,
+    ocr_concurrency: int = 1,
+) -> bool:
+    if language not in ("pol", "eng"):
+        raise ValueError("Unsupported subtitle language: {}".format(language))
+
+    prefix = _video_log_prefix(movie_path)
+    language_label = "Polish" if language == "pol" else "English"
+    ffprobe = find_executable("ffprobe")
+    if ffprobe is None:
+        log.warning("%sffprobe is not available; cannot check embedded %s subtitles", prefix, language_label)
+        return False
+    try:
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=index,codec_name:stream_tags=language,title",
+                "-of",
+                "json",
+                movie_path,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        streams = json.loads(probe.stdout).get("streams", [])
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+        log.warning("%sCould not inspect embedded %s subtitles: %s", prefix, language_label, error)
+        return False
+
+    matching_streams = [
+        stream for stream in streams if _is_language_track(stream, language) is True and stream.get("index") is not None
+    ]
+    if not matching_streams:
+        return False
+
+    text_streams = [stream for stream in matching_streams if stream.get("codec_name") not in BITMAP_SUBTITLE_CODECS]
+    if text_streams:
+        ffmpeg = find_executable("ffmpeg")
+        if ffmpeg is None:
+            log.warning("%sffmpeg is not available; cannot extract embedded %s text subtitles", prefix, language_label)
+        else:
+            subtitles, errors = _extract_text_subtitles(ffmpeg, movie_path, text_streams, prefix)
+            for stream in text_streams:
+                stream_index = stream["index"]
+                text = subtitles.get(stream_index, "")
+                if parse_subtitles(text):
+                    if save_extracted_subtitle(
+                        movie_path,
+                        text,
+                        False,
+                        1,
+                        suffix_prefix=None,
+                        language_label=language_label,
+                        target_path=target_path,
+                    ):
+                        log.log(
+                            PROGRESS_LEVEL,
+                            "%sUsing embedded %s text subtitle stream %s instead of downloading",
+                            prefix,
+                            language_label,
+                            stream_index,
+                        )
+                        return True
+                else:
+                    log.warning(
+                        "%sTagged %s subtitle stream %s could not be extracted: %s",
+                        prefix,
+                        language_label,
+                        stream_index,
+                        errors.get(stream_index, "no readable subtitle cues"),
+                    )
+
+    bitmap_streams = [stream for stream in matching_streams if stream.get("codec_name") in BITMAP_SUBTITLE_CODECS]
+    pgs_stream_indices = {
+        stream["index"] for stream in bitmap_streams if stream.get("codec_name") == "hdmv_pgs_subtitle"
+    }
+    if pgs_stream_indices:
+        extracted_tracks = extract_ocr_tracks(movie_path, language=language, stream_indices=pgs_stream_indices)
+        if extracted_tracks is not None:
+            try:
+                ocr_subtitles = read_ocr_references(movie_path, ocr_concurrency, extracted_tracks)
+                for _, text in ocr_subtitles:
+                    if parse_subtitles(text) and save_extracted_subtitle(
+                        movie_path,
+                        text,
+                        False,
+                        1,
+                        suffix_prefix=None,
+                        language_label=language_label,
+                        target_path=target_path,
+                    ):
+                        log.log(
+                            PROGRESS_LEVEL,
+                            "%sUsing OCR of embedded %s PGS subtitle instead of downloading",
+                            prefix,
+                            language_label,
+                        )
+                        return True
+            finally:
+                extracted_tracks.cleanup()
+
+    unsupported_bitmap_streams = [
+        stream for stream in bitmap_streams if stream.get("codec_name") != "hdmv_pgs_subtitle"
+    ]
+    if unsupported_bitmap_streams:
+        codecs = ", ".join(sorted({str(stream.get("codec_name")) for stream in unsupported_bitmap_streams}))
+        log.warning("%sCannot OCR embedded %s subtitle codec(s): %s", prefix, language_label, codecs)
+    return False
 
 
 def extract_embedded_subtitles(movie_path: str, subdir: bool = False, suffix: Optional[str] = None) -> bool:

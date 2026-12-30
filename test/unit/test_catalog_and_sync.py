@@ -2397,6 +2397,95 @@ def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp
     assert not (tmp_path / "subtitles" / "video.eng.3.srt").exists()
 
 
+def test_extract_embedded_requested_language_uses_matching_text_track(monkeypatch, tmp_path):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    movie_path = tmp_path / "video.mkv"
+    target_path = tmp_path / "video.srt"
+    polish_text = "1\n00:00:01,000 --> 00:00:02,000\nPolskie napisy\n"
+    extracted_streams = []
+
+    def fake_run(command, **_kwargs):
+        assert command[0] == "ffprobe"
+        return type(
+            "Result",
+            (),
+            {
+                "stdout": json.dumps(
+                    {
+                        "streams": [
+                            {"index": 2, "codec_name": "subrip", "tags": {"language": "pol"}},
+                            {"index": 3, "codec_name": "subrip", "tags": {"language": "eng"}},
+                        ]
+                    }
+                )
+            },
+        )()
+
+    def fake_extract(_ffmpeg, _movie, streams, _prefix):
+        extracted_streams.extend(stream["index"] for stream in streams)
+        return {2: polish_text}, {}
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "_extract_text_subtitles", fake_extract)
+
+    assert sync.extract_embedded_subtitle_for_language(str(movie_path), "pol", str(target_path))
+    assert extracted_streams == [2]
+    assert target_path.read_text(encoding="utf-8-sig") == polish_text
+
+
+def test_extract_embedded_requested_language_ocr_uses_language_tagged_pgs_track(monkeypatch, tmp_path):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    movie_path = tmp_path / "video.mkv"
+    target_path = tmp_path / "video.srt"
+    polish_text = "1\n00:00:01,000 --> 00:00:02,000\nPolskie napisy\n"
+    ocr_calls = []
+
+    class FakeOcrTracks:
+        def cleanup(self):
+            pass
+
+    def fake_run(command, **_kwargs):
+        assert command[0] == "ffprobe"
+        return type(
+            "Result",
+            (),
+            {
+                "stdout": json.dumps(
+                    {
+                        "streams": [
+                            {"index": 4, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "pol"}},
+                            {"index": 5, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+                        ]
+                    }
+                )
+            },
+        )()
+
+    def fake_extract_tracks(_movie_path, language, stream_indices):
+        ocr_calls.append((language, stream_indices))
+        return FakeOcrTracks()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "extract_ocr_tracks", fake_extract_tracks)
+    monkeypatch.setattr(
+        sync,
+        "read_ocr_references",
+        lambda *_args, **_kwargs: [("embedded: OCR stream 4", polish_text)],
+    )
+
+    assert sync.extract_embedded_subtitle_for_language(str(movie_path), "pol", str(target_path))
+    assert ocr_calls == [("pol", {4})]
+    assert target_path.read_text(encoding="utf-8-sig") == polish_text
+
+
 def test_embedded_subtitle_probe_handles_missing_stdout(monkeypatch, caplog):
     import logging
 
@@ -2479,6 +2568,9 @@ def test_ocr_language_hints_recognize_english_and_unknown_tracks():
     assert sync._is_english_track({"tags": {"language": "und", "title": "English SDH"}}) is True
     assert sync._is_english_track({"tags": {"language": "fre"}}) is False
     assert sync._is_english_track({"tags": {"language": "und"}}) is None
+    assert sync._is_language_track({"tags": {"language": "pol"}}, "pol") is True
+    assert sync._is_language_track({"tags": {"language": "und", "title": "Polish SDH"}}, "pol") is True
+    assert sync._is_language_track({"tags": {"language": "eng"}}, "pol") is False
 
 
 def test_extract_ocr_tracks_prefers_english_and_unknown_metadata(monkeypatch):
@@ -2522,6 +2614,56 @@ def test_extract_ocr_tracks_prefers_english_and_unknown_metadata(monkeypatch):
             for index, value in enumerate(extraction_commands[0])
             if value == "-map"
         ] == [2, 4]
+    finally:
+        extracted.cleanup()
+
+
+def test_polish_ocr_uses_polish_language_in_pgsrip(monkeypatch):
+    import json
+    import os
+
+    import napi.subtitle_sync as sync
+
+    ocr_commands = []
+
+    def fake_run(command, **_kwargs):
+        if command[0] == "ffprobe":
+            return type(
+                "Result",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "streams": [
+                                {"index": 2, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "pol"}},
+                                {"index": 3, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+                            ]
+                        }
+                    )
+                },
+            )()
+        if command[0] == "ffmpeg":
+            return type("Result", (), {"stdout": b""})()
+        if command[1:4] == ["-m", "napi.pgsrip_runner", "rip"]:
+            ocr_commands.append(command)
+            srt_path = os.path.splitext(command[-1])[0] + ".srt"
+            with open(srt_path, "w", encoding="utf-8") as subtitle_file:
+                subtitle_file.write("1\n00:00:01,000 --> 00:00:02,000\nPolskie napisy\n")
+            return type("Result", (), {"stdout": b""})()
+        raise AssertionError("Unexpected subprocess command")
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync, "_pgsrip_python", lambda _movie_path: "python")
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    extracted = sync.extract_ocr_tracks("video.mkv", language="pol")
+    assert extracted is not None
+    try:
+        references = sync.read_ocr_references("video.mkv", extracted_tracks=extracted)
+        assert references == [("embedded: OCR stream 2", "1\n00:00:01,000 --> 00:00:02,000\nPolskie napisy\n")]
+        assert len(ocr_commands) == 1
+        assert ocr_commands[0][ocr_commands[0].index("--language") + 1] == "pl"
+        assert ocr_commands[0][-1].endswith("stream-2.pl.sup")
     finally:
         extracted.cleanup()
 
@@ -4558,6 +4700,65 @@ def test_update_pipeline_retries_intermediate_and_promotes_verified_output(tmp_p
     assert final_path.read_text(encoding="utf-8") == "subtitle to retry"
     assert not retry_path.exists()
     assert summary == [("VERIFIED", str(final_path))]
+
+
+def test_batch_pipeline_skips_download_when_requested_embedded_subtitle_is_extracted(tmp_path, monkeypatch):
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+
+    import napi.main as cli
+
+    monkeypatch.setattr(cli, "ThreadPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(cli, "available_system_memory_gib", lambda: 16.0)
+    movie_path = tmp_path / "Movie.mkv"
+    movie_path.touch()
+    target_path = movie_path.with_suffix(".srt")
+    extraction_calls = []
+    postprocessing = []
+
+    def fake_extract(movie, language, target):
+        extraction_calls.append((movie, language, target))
+        target_path.write_text("embedded subtitle", encoding="utf-8")
+        return True
+
+    def fake_normalize(_movie, _target):
+        postprocessing.append("durations")
+
+    def fake_signature(_target, _signature):
+        postprocessing.append("signature")
+        return True
+
+    def unexpected_download(*_args, **_kwargs):
+        raise AssertionError("A catalogue download should not be scheduled")
+
+    monkeypatch.setattr(cli, "extract_embedded_subtitle_for_language", fake_extract)
+    monkeypatch.setattr(cli, "_normalize_downloaded_subtitle_durations", fake_normalize)
+    monkeypatch.setattr(cli, "append_signature", fake_signature)
+    monkeypatch.setattr(cli, "_download_batch_movie", unexpected_download)
+    args = argparse.Namespace(
+        target=None,
+        no_sync=False,
+        update=False,
+        subdir=False,
+        suffix=None,
+        save_extracted=False,
+        signature="signature",
+        lang="pol",
+        src=None,
+        hash=None,
+        catalog_url=None,
+        fix_durations=True,
+    )
+    summary = []
+
+    exit_code = cli._process_batch_pipeline([(str(movie_path), None)], args, None, summary)
+
+    assert exit_code == cli.EXIT_CODE_OK
+    assert extraction_calls == [(str(movie_path), "pol", str(target_path))]
+    assert target_path.read_text(encoding="utf-8") == "embedded subtitle"
+    assert postprocessing == ["durations", "signature"]
+    assert summary == [("EXTRACTED", str(target_path))]
 
 
 def test_batch_interrupt_cancels_queued_futures_and_stops_submissions(monkeypatch):
