@@ -3,7 +3,7 @@ import os
 import select
 import sys
 import time
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Dict, List, Optional
 
 from napi.browser_bridge import BrowserBridge
@@ -32,28 +32,42 @@ class NapiprojektBrowserCatalog:
         self._verification_acknowledged = False
         self._verification_prompt_error: Optional[str] = None
         self._search_lock = Lock()
+        self._cancelled = Event()
 
     def __enter__(self) -> "NapiprojektBrowserCatalog":
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         if self._bridge is not None:
-            self._bridge.close()
+            self._bridge.close(graceful=not self._cancelled.is_set())
+            self._bridge = None
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        if self._bridge is not None:
+            self._bridge.close(graceful=False)
             self._bridge = None
 
     def _start(self) -> None:
+        if self._cancelled.is_set():
+            raise CatalogError("Napiprojekt browser search cancelled")
         if self._bridge is not None:
             return
         if self._startup_error is not None:
             raise CatalogError(self._startup_error)
         bridge = BrowserBridge()
+        self._bridge = bridge
         try:
             bridge.start()
         except CatalogError as error:
-            bridge.close()
+            bridge.close(graceful=False)
+            self._bridge = None
             self._startup_error = str(error)
             raise
-        self._bridge = bridge
+        if self._cancelled.is_set():
+            bridge.close(graceful=False)
+            self._bridge = None
+            raise CatalogError("Napiprojekt browser search cancelled")
 
     def search_candidates(
         self, movie_path: str, year: Optional[int] = None, catalog_url: Optional[str] = None
@@ -64,6 +78,8 @@ class NapiprojektBrowserCatalog:
     def _search_candidates(
         self, movie_path: str, year: Optional[int] = None, catalog_url: Optional[str] = None
     ) -> List[SubtitleCandidate]:
+        if self._cancelled.is_set():
+            raise CatalogError("Napiprojekt browser search cancelled")
         if self._verification_prompt_error is not None:
             raise CatalogError(self._verification_prompt_error)
         if catalog_url is not None:
@@ -98,7 +114,11 @@ class NapiprojektBrowserCatalog:
                 job["filmweb_id"] = filmweb_match.filmweb_id
             if filmweb_match.filmweb_url is not None:
                 job["filmweb_url"] = filmweb_match.filmweb_url
+        if self._cancelled.is_set():
+            raise CatalogError("Napiprojekt browser search cancelled")
         response = bridge.request(job)
+        if self._cancelled.is_set():
+            raise CatalogError("Napiprojekt browser search cancelled")
         if response.get("status") == "verification":
             verification_message = response.get("message") or "Napiprojekt verification is required"
             verification_page = response.get("resume_page_url")

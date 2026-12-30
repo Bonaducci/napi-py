@@ -19,6 +19,7 @@ from napi.encoding import decode_subs
 from napi.logging_utils import PROGRESS_LEVEL
 from napi.media_tools import find_executable
 from napi.store_subs import get_target_path_for_subtitle
+from napi.subprocess_utils import run_interruptible
 from napi.subtitle_format import normalize_ocr_subtitle_markup
 
 log = logging.getLogger(__name__)
@@ -603,6 +604,7 @@ class OcrTrackBatch:
     sample_streams: Set[int] = field(default_factory=set)
     english_streams: Set[int] = field(default_factory=set)
     ocr_language: str = "en"
+    vobsub_streams: Set[int] = field(default_factory=set)
 
     def cleanup(self) -> None:
         self.directory.cleanup()
@@ -621,7 +623,7 @@ def _pgsrip_python(movie_path: Optional[str] = None) -> str:
         return sys.executable
 
     if gpu_python and os.path.isfile(gpu_python):
-        log.log(PROGRESS_LEVEL, "%sUsing DirectML GPU environment for PGS OCR", prefix)
+        log.log(PROGRESS_LEVEL, "%sUsing DirectML GPU environment for embedded subtitle OCR", prefix)
         return gpu_python
 
     log.warning("%sConfigured GPU OCR interpreter is unavailable; using the current Python environment", prefix)
@@ -686,7 +688,7 @@ def _sample_ocr_tracks(movie_path: str, extracted_tracks: OcrTrackBatch, pgsrip_
     command = [pgsrip_python, "-m", "napi.pgsrip_runner", "probe", "--workers", "1"]
     command.extend("{}={}".format(stream_index, sup_path) for stream_index, sup_path in tracks)
     try:
-        result = subprocess.run(
+        result = run_interruptible(
             command,
             check=True,
             stdout=subprocess.PIPE,
@@ -707,6 +709,55 @@ def _sample_ocr_tracks(movie_path: str, extracted_tracks: OcrTrackBatch, pgsrip_
         return {}
 
 
+def _read_vobsub_ocr_tracks(
+    movie_path: str,
+    stream_indices: Set[int],
+    language: str,
+    concurrent_jobs: int,
+) -> Dict[int, str]:
+    if not stream_indices:
+        return {}
+    prefix = _video_log_prefix(movie_path)
+    command = [
+        _pgsrip_python(movie_path),
+        "-m",
+        "napi.vobsub_ocr_runner",
+        "--language",
+        language,
+        "--workers",
+        str(_ocr_worker_count(concurrent_jobs)),
+        "--streams",
+        ",".join(str(index) for index in sorted(stream_indices)),
+        movie_path,
+    ]
+    try:
+        result = run_interruptible(
+            command,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+        )
+        decoded = json.loads(result.stdout)
+        if not isinstance(decoded, dict):
+            raise ValueError("VobSub OCR returned invalid stream data")
+        return {
+            int(stream_index): text
+            for stream_index, text in decoded.items()
+            if str(stream_index).isdigit() and isinstance(text, str) and text.strip()
+        }
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.strip() if isinstance(error.stderr, str) and error.stderr.strip() else str(error)
+        log.warning("%sCould not OCR embedded VobSub subtitles: %s", prefix, detail)
+        return {}
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+        log.warning("%sCould not OCR embedded VobSub subtitles: %s", prefix, error)
+        return {}
+
+
 def extract_ocr_tracks(
     movie_path: str,
     language: str = "eng",
@@ -716,15 +767,13 @@ def extract_ocr_tracks(
         raise ValueError("Unsupported subtitle language: {}".format(language))
     prefix = _video_log_prefix(movie_path)
     ffprobe = find_executable("ffprobe")
-    ffmpeg = find_executable("ffmpeg")
-    pgsrip = find_executable("pgsrip")
-    if ffprobe is None or ffmpeg is None or pgsrip is None:
-        log.warning("%sPGS OCR needs ffprobe, ffmpeg, and pgsrip; skipping OCR-based synchronization", prefix)
+    if ffprobe is None:
+        log.warning("%sOCR of embedded image subtitles needs ffprobe; skipping OCR-based synchronization", prefix)
         return None
 
     with _media_extraction_lock:
         try:
-            probe = subprocess.run(
+            probe = run_interruptible(
                 [
                     ffprobe,
                     "-v",
@@ -749,42 +798,61 @@ def extract_ocr_tracks(
             log.warning("%sCould not inspect embedded image subtitles for OCR: %s", prefix, error)
             return None
 
-    pgs_streams = [
+    bitmap_streams = [
         stream
         for stream in streams
-        if stream.get("codec_name") == "hdmv_pgs_subtitle" and stream.get("index") is not None
+        if stream.get("codec_name") in ("hdmv_pgs_subtitle", "dvd_subtitle") and stream.get("index") is not None
     ]
-    if not pgs_streams:
+    if not bitmap_streams:
         return None
 
     ocr_language = "en" if language == "eng" else "pl"
     if stream_indices is not None:
         selected_streams = [
             stream
-            for stream in pgs_streams
+            for stream in bitmap_streams
             if stream["index"] in stream_indices and _is_language_track(stream, language) is True
         ]
         sample_streams = set()
     elif language == "eng":
-        english_tracks = {stream["index"] for stream in pgs_streams if _is_english_track(stream) is True}
+        english_tracks = {stream["index"] for stream in bitmap_streams if _is_english_track(stream) is True}
         if english_tracks:
-            selected_streams = [stream for stream in pgs_streams if _is_english_track(stream) is not False]
-            sample_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is None}
+            selected_streams = [stream for stream in bitmap_streams if _is_english_track(stream) is not False]
+            sample_streams = {
+                stream["index"]
+                for stream in selected_streams
+                if stream.get("codec_name") == "hdmv_pgs_subtitle" and _is_english_track(stream) is None
+            }
         else:
-            selected_streams = pgs_streams
-            sample_streams = {stream["index"] for stream in selected_streams}
+            selected_streams = bitmap_streams
+            sample_streams = {
+                stream["index"] for stream in selected_streams if stream.get("codec_name") == "hdmv_pgs_subtitle"
+            }
     else:
-        selected_streams = [stream for stream in pgs_streams if _is_language_track(stream, language) is True]
+        selected_streams = [stream for stream in bitmap_streams if _is_language_track(stream, language) is True]
         sample_streams = set()
     if not selected_streams:
         return None
-    skipped_stream_count = len(pgs_streams) - len(selected_streams)
+
+    pgs_streams = [stream for stream in selected_streams if stream.get("codec_name") == "hdmv_pgs_subtitle"]
+    vobsub_streams = {stream["index"] for stream in selected_streams if stream.get("codec_name") == "dvd_subtitle"}
+    ffmpeg = find_executable("ffmpeg") if pgs_streams else None
+    pgsrip = find_executable("pgsrip") if pgs_streams else None
+    if pgs_streams and (ffmpeg is None or pgsrip is None):
+        log.warning("%sPGS OCR needs ffmpeg and pgsrip; skipping OCR of PGS tracks", prefix)
+        pgs_streams = []
+        sample_streams.clear()
+    if not pgs_streams and not vobsub_streams:
+        return None
+
+    skipped_stream_count = len(bitmap_streams) - len(selected_streams)
     if skipped_stream_count:
         log.log(
             PROGRESS_LEVEL,
-            "%sSkipped %s PGS tracks tagged as non-English",
+            "%sSkipped %s bitmap tracks tagged as non-%s",
             prefix,
             skipped_stream_count,
+            "English" if language == "eng" else "Polish",
         )
 
     temporary_directory = tempfile.TemporaryDirectory(prefix="napi-pgs-ocr-")
@@ -793,57 +861,65 @@ def extract_ocr_tracks(
             stream["index"]: os.path.join(
                 temporary_directory.name, "stream-{}.{}.sup".format(stream["index"], ocr_language)
             )
-            for stream in selected_streams
+            for stream in pgs_streams
         }
-        extraction_command = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-v", "error", "-i", movie_path]
-        for stream_index, sup_path in sup_paths.items():
-            extraction_command.extend(["-map", "0:{}".format(stream_index), "-c:s", "copy", "-f", "sup", sup_path])
-        try:
-            with _media_extraction_lock:
-                subprocess.run(
-                    extraction_command,
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=600,
-                )
-        except (OSError, subprocess.SubprocessError) as error:
-            log.debug("%sCould not extract all PGS streams together; retrying individually: %s", prefix, error)
+        if sup_paths and ffmpeg is not None:
+            extraction_command = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-v", "error", "-i", movie_path]
             for stream_index, sup_path in sup_paths.items():
-                try:
-                    with _media_extraction_lock:
-                        subprocess.run(
-                            [
-                                ffmpeg,
-                                "-y",
-                                "-nostdin",
-                                "-hide_banner",
-                                "-v",
-                                "error",
-                                "-i",
-                                movie_path,
-                                "-map",
-                                "0:{}".format(stream_index),
-                                "-c:s",
-                                "copy",
-                                "-f",
-                                "sup",
-                                sup_path,
-                            ],
-                            check=True,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            timeout=600,
-                        )
-                except (OSError, subprocess.SubprocessError) as stream_error:
-                    log.debug(
-                        "%sCould not extract embedded subtitle stream %s: %s",
-                        prefix,
-                        stream_index,
-                        stream_error,
+                extraction_command.extend(["-map", "0:{}".format(stream_index), "-c:s", "copy", "-f", "sup", sup_path])
+            try:
+                with _media_extraction_lock:
+                    run_interruptible(
+                        extraction_command,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
                     )
+            except (OSError, subprocess.SubprocessError) as error:
+                log.debug("%sCould not extract all PGS streams together; retrying individually: %s", prefix, error)
+                for stream_index, sup_path in sup_paths.items():
+                    try:
+                        with _media_extraction_lock:
+                            run_interruptible(
+                                [
+                                    ffmpeg,
+                                    "-y",
+                                    "-nostdin",
+                                    "-hide_banner",
+                                    "-v",
+                                    "error",
+                                    "-i",
+                                    movie_path,
+                                    "-map",
+                                    "0:{}".format(stream_index),
+                                    "-c:s",
+                                    "copy",
+                                    "-f",
+                                    "sup",
+                                    sup_path,
+                                ],
+                                check=True,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                timeout=600,
+                            )
+                    except (OSError, subprocess.SubprocessError) as stream_error:
+                        log.debug(
+                            "%sCould not extract embedded subtitle stream %s: %s",
+                            prefix,
+                            stream_index,
+                            stream_error,
+                        )
         english_streams = {stream["index"] for stream in selected_streams if _is_english_track(stream) is True}
-        return OcrTrackBatch(temporary_directory, sup_paths, sample_streams, english_streams, ocr_language)
+        return OcrTrackBatch(
+            directory=temporary_directory,
+            sup_paths=sup_paths,
+            sample_streams=sample_streams,
+            english_streams=english_streams,
+            ocr_language=ocr_language,
+            vobsub_streams=vobsub_streams,
+        )
     except BaseException:
         temporary_directory.cleanup()
         raise
@@ -873,7 +949,7 @@ def _iter_ocr_references(
         if stream_index in skipped_streams:
             continue
         try:
-            subprocess.run(
+            run_interruptible(
                 [
                     pgsrip_python,
                     "-m",
@@ -903,23 +979,44 @@ def _iter_ocr_references(
         if parse_subtitles(text):
             successful += 1
             yield stream_index, text
-    candidate_count = len(extracted_tracks.sup_paths) - len(skipped_streams)
-    if skipped_streams:
-        log.log(
-            PROGRESS_LEVEL,
-            "%sOCR succeeded for %s/%s selected PGS tracks; %s skipped by language preflight",
-            prefix,
-            successful,
-            candidate_count,
-            len(skipped_streams),
+    if extracted_tracks.sup_paths:
+        candidate_count = len(extracted_tracks.sup_paths) - len(skipped_streams)
+        if skipped_streams:
+            log.log(
+                PROGRESS_LEVEL,
+                "%sOCR succeeded for %s/%s selected PGS tracks; %s skipped by language preflight",
+                prefix,
+                successful,
+                candidate_count,
+                len(skipped_streams),
+            )
+        else:
+            log.log(
+                PROGRESS_LEVEL,
+                "%sOCR succeeded for %s/%s embedded PGS subtitle tracks",
+                prefix,
+                successful,
+                len(extracted_tracks.sup_paths),
+            )
+
+    if extracted_tracks.vobsub_streams:
+        vobsub_texts = _read_vobsub_ocr_tracks(
+            movie_path,
+            extracted_tracks.vobsub_streams,
+            extracted_tracks.ocr_language,
+            concurrent_jobs,
         )
-    else:
+        successful_vobsub = 0
+        for stream_index, text in vobsub_texts.items():
+            if parse_subtitles(text):
+                successful_vobsub += 1
+                yield stream_index, text
         log.log(
             PROGRESS_LEVEL,
-            "%sOCR succeeded for %s/%s embedded PGS subtitle tracks",
+            "%sOCR succeeded for %s/%s embedded VobSub subtitle tracks",
             prefix,
-            successful,
-            len(extracted_tracks.sup_paths),
+            successful_vobsub,
+            len(extracted_tracks.vobsub_streams),
         )
 
 
@@ -1068,7 +1165,7 @@ def _read_sidecar(movie_path: str) -> List[Tuple[str, str]]:
 def _read_subtitle_frame_starts(ffprobe: str, movie_path: str, stream_index: int) -> List[float]:
     prefix = _video_log_prefix(movie_path)
     try:
-        result = subprocess.run(
+        result = run_interruptible(
             [
                 ffprobe,
                 "-v",
@@ -1143,7 +1240,7 @@ def _extract_text_subtitles(
         return stderr or str(error)
 
     def extract_one(stream_index: int) -> str:
-        result = subprocess.run(
+        result = run_interruptible(
             [
                 ffmpeg,
                 "-nostdin",
@@ -1175,7 +1272,7 @@ def _extract_text_subtitles(
         subtitles: Dict[int, str] = {}
         errors: Dict[int, str] = {}
         try:
-            subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            run_interruptible(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except (OSError, subprocess.SubprocessError) as error:
             log.debug("%sCould not extract text subtitle streams together; retrying individually: %s", prefix, error)
             for stream_index in stream_indices:
@@ -1267,7 +1364,7 @@ def _read_embedded(
         log.warning("%sffprobe is not available; cannot inspect embedded subtitles", prefix)
         return []
     try:
-        probe = subprocess.run(
+        probe = run_interruptible(
             [
                 ffprobe,
                 "-v",
@@ -1421,7 +1518,7 @@ def extract_embedded_subtitle_for_language(
         log.warning("%sffprobe is not available; cannot check embedded %s subtitles", prefix, language_label)
         return False
     try:
-        probe = subprocess.run(
+        probe = run_interruptible(
             [
                 ffprobe,
                 "-v",
@@ -1490,11 +1587,13 @@ def extract_embedded_subtitle_for_language(
                     )
 
     bitmap_streams = [stream for stream in matching_streams if stream.get("codec_name") in BITMAP_SUBTITLE_CODECS]
-    pgs_stream_indices = {
-        stream["index"] for stream in bitmap_streams if stream.get("codec_name") == "hdmv_pgs_subtitle"
+    ocr_stream_indices = {
+        stream["index"]
+        for stream in bitmap_streams
+        if stream.get("codec_name") in ("hdmv_pgs_subtitle", "dvd_subtitle")
     }
-    if pgs_stream_indices:
-        extracted_tracks = extract_ocr_tracks(movie_path, language=language, stream_indices=pgs_stream_indices)
+    if ocr_stream_indices:
+        extracted_tracks = extract_ocr_tracks(movie_path, language=language, stream_indices=ocr_stream_indices)
         if extracted_tracks is not None:
             try:
                 ocr_subtitles = read_ocr_references(movie_path, ocr_concurrency, extracted_tracks)
@@ -1519,7 +1618,7 @@ def extract_embedded_subtitle_for_language(
                 extracted_tracks.cleanup()
 
     unsupported_bitmap_streams = [
-        stream for stream in bitmap_streams if stream.get("codec_name") != "hdmv_pgs_subtitle"
+        stream for stream in bitmap_streams if stream.get("codec_name") not in ("hdmv_pgs_subtitle", "dvd_subtitle")
     ]
     if unsupported_bitmap_streams:
         codecs = ", ".join(sorted({str(stream.get("codec_name")) for stream in unsupported_bitmap_streams}))

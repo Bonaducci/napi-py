@@ -54,8 +54,9 @@ def test_download_for_retries_after_rate_limit_and_paces_requests(monkeypatch):
     def fake_sleep(delay):
         sleeps.append(delay)
         clock[0] += delay
+        return False
 
-    monkeypatch.setattr(api.time, "sleep", fake_sleep)
+    monkeypatch.setattr(api, "wait_for_cancellation", fake_sleep)
     monkeypatch.setattr(api.request, "urlopen", rate_limited)
 
     assert api.download_for("a" * 32) == b"subtitle"
@@ -97,8 +98,9 @@ def test_download_for_uses_exponential_backoff_without_retry_after(monkeypatch):
     def fake_sleep(delay):
         sleeps.append(delay)
         clock[0] += delay
+        return False
 
-    monkeypatch.setattr(api.time, "sleep", fake_sleep)
+    monkeypatch.setattr(api, "wait_for_cancellation", fake_sleep)
     monkeypatch.setattr(api.request, "urlopen", rate_limited)
 
     assert api.download_for("a" * 32) == b"subtitle"
@@ -210,6 +212,23 @@ def test_microdvd_embedded_frame_rate_overrides_video_frame_rate():
     subtitles = "{1}{1}25.000\n{25}{50}Subtitle\n"
 
     assert convert_microdvd_to_srt(subtitles, 24000 / 1001) == ("1\n00:00:01,000 --> 00:00:02,000\nSubtitle\n")
+
+
+def test_microdvd_conversion_skips_reversed_cues_and_keeps_valid_cues():
+    from napi.subtitle_format import convert_microdvd_to_srt
+
+    subtitles = "{100}{50}Invalid cue\n{75}{125}Valid cue\n"
+
+    assert convert_microdvd_to_srt(subtitles, 25.0) == ("1\n00:00:03,000 --> 00:00:05,000\nValid cue\n")
+
+
+def test_microdvd_conversion_rejects_file_with_only_reversed_cues():
+    import pytest
+
+    from napi.subtitle_format import convert_microdvd_to_srt
+
+    with pytest.raises(ValueError, match="MicroDVD subtitle contains no valid cues"):
+        convert_microdvd_to_srt("{100}{50}Invalid cue\n", 25.0)
 
 
 def test_microdvd_translator_and_proofreader_credits_are_preserved():

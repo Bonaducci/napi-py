@@ -103,6 +103,8 @@ class BrowserBridge:
         self.disconnected = threading.Event()
         self._results: Dict[str, Dict[str, Any]] = {}
         self._condition = threading.Condition()
+        self._closed = threading.Event()
+        self._close_lock = threading.Lock()
         self._server: Optional[_BridgeServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -114,6 +116,8 @@ class BrowserBridge:
         return "http://127.0.0.1:{}".format(port)
 
     def start(self) -> None:
+        if self._closed.is_set():
+            raise CatalogError("Browser bridge was already closed")
         if self._server is not None:
             return
         self._server = _BridgeServer(("127.0.0.1", 0), self)
@@ -126,6 +130,8 @@ class BrowserBridge:
         deadline = time.monotonic() + 45
         try:
             while not self.connected.is_set():
+                if self._closed.is_set():
+                    raise CatalogError("Browser bridge was closed before the browser extension connected")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.close()
@@ -143,6 +149,8 @@ class BrowserBridge:
             self._condition.notify_all()
 
     def request(self, job: Dict[str, Any], timeout: int = 300) -> Dict[str, Any]:
+        if self._closed.is_set():
+            raise CatalogError("Browser bridge request cancelled")
         request_id = secrets.token_hex(16)
         queued_job = dict(job)
         queued_job["request_id"] = request_id
@@ -150,6 +158,8 @@ class BrowserBridge:
         deadline = time.time() + timeout
         with self._condition:
             while request_id not in self._results:
+                if self._closed.is_set():
+                    raise CatalogError("Browser bridge request cancelled")
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise CatalogError("Timed out waiting for the browser extension to return catalog results")
@@ -157,15 +167,22 @@ class BrowserBridge:
             result = self._results.pop(request_id)
         return result
 
-    def close(self) -> None:
-        if self._server is None:
-            return
-        if self.connected.is_set():
-            self.jobs.put({"action": "shutdown"})
-            self.disconnected.wait(3)
-        self._server.shutdown()
-        self._server.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        self._server = None
-        self._thread = None
+    def close(self, graceful: bool = True) -> None:
+        with self._close_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            with self._condition:
+                self._condition.notify_all()
+            server = self._server
+            if server is None:
+                return
+            if graceful and self.connected.is_set():
+                self.jobs.put({"action": "shutdown"})
+                self.disconnected.wait(3)
+            server.shutdown()
+            server.server_close()
+            if self._thread is not None:
+                self._thread.join(timeout=2)
+            self._server = None
+            self._thread = None

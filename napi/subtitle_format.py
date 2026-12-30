@@ -99,7 +99,7 @@ def convert_microdvd_to_srt(subtitles: str, frame_rate: float) -> str:
             continue
         start_frame, end_frame = int(match.group(1)), int(match.group(2))
         if end_frame < start_frame:
-            raise ValueError("MicroDVD subtitle ends before it starts")
+            continue
         text = "\n".join(_format_microdvd_line(part) for part in match.group(3).split("|"))
         rendered.append(
             "{}\n{} --> {}\n{}".format(

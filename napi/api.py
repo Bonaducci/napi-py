@@ -8,6 +8,8 @@ from typing import Optional
 from urllib import request
 from urllib.error import HTTPError
 
+from napi.subprocess_utils import check_cancellation_requested, wait_for_cancellation
+
 log = logging.getLogger(__name__)
 MIN_REQUEST_INTERVAL_SECONDS = 10
 INITIAL_RETRY_SECONDS = 60
@@ -35,8 +37,9 @@ def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
 def _wait_for_request_slot() -> None:
     global _next_request_at
     delay = _next_request_at - time.monotonic()
-    if delay > 0:
-        time.sleep(delay)
+    if delay > 0 and wait_for_cancellation(delay):
+        check_cancellation_requested()
+    check_cancellation_requested()
     _next_request_at = time.monotonic() + MIN_REQUEST_INTERVAL_SECONDS
 
 
@@ -73,10 +76,13 @@ def download_for(movie_hash: str, lang: str = "pol") -> bytes:
     retry_delay = INITIAL_RETRY_SECONDS
     with _request_lock:
         while True:
+            check_cancellation_requested()
             _wait_for_request_slot()
             try:
                 with request.urlopen(the_url, timeout=15) as response:
-                    return response.read()
+                    result = response.read()
+                check_cancellation_requested()
+                return result
             except HTTPError as error:
                 if error.code != 429:
                     raise
@@ -88,6 +94,7 @@ def download_for(movie_hash: str, lang: str = "pol") -> bytes:
                     delay,
                     " (Retry-After header)" if retry_after is not None else " (exponential backoff)",
                 )
-                time.sleep(delay)
+                if wait_for_cancellation(delay):
+                    check_cancellation_requested()
                 if retry_after is None:
                     retry_delay = min(retry_delay * 2, MAX_RETRY_SECONDS)

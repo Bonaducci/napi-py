@@ -2324,7 +2324,7 @@ def test_bitmap_subtitle_stream_uses_frame_timestamps_without_srt_muxing(monkeyp
         raise AssertionError("Bitmap subtitles should not be muxed as SRT")
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     caplog.set_level(PROGRESS_LEVEL, logger="napi.subtitle_sync")
 
     references = read_reference_subtitles("Boardwalk.Empire.S01E01.1080p.mkv")
@@ -2375,7 +2375,7 @@ def test_text_subtitle_streams_are_extracted_in_one_ffmpeg_pass(monkeypatch, tmp
         return type("Result", (), {"stdout": b""})()
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     movie_path = tmp_path / "video.mkv"
     references = sync.read_reference_subtitles(str(movie_path), save_extracted=True, subdir=True)
@@ -2429,7 +2429,7 @@ def test_extract_embedded_requested_language_uses_matching_text_track(monkeypatc
         return {2: polish_text}, {}
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     monkeypatch.setattr(sync, "_extract_text_subtitles", fake_extract)
 
     assert sync.extract_embedded_subtitle_for_language(str(movie_path), "pol", str(target_path))
@@ -2473,7 +2473,7 @@ def test_extract_embedded_requested_language_ocr_uses_language_tagged_pgs_track(
         return FakeOcrTracks()
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     monkeypatch.setattr(sync, "extract_ocr_tracks", fake_extract_tracks)
     monkeypatch.setattr(
         sync,
@@ -2497,7 +2497,7 @@ def test_embedded_subtitle_probe_handles_missing_stdout(monkeypatch, caplog):
         return type("Result", (), {"stdout": None})()
 
     monkeypatch.setattr(sync, "find_executable", lambda _: "ffprobe")
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     caplog.set_level(logging.WARNING, logger="napi.subtitle_sync")
 
     assert sync._read_embedded("video.mkv") == []
@@ -2544,7 +2544,7 @@ def test_ocr_track_failures_are_summarized(monkeypatch, caplog):
         raise AssertionError("Unexpected subprocess command")
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     caplog.set_level(logging.DEBUG, logger="napi.subtitle_sync")
 
     references = sync.read_ocr_references("video.mkv")
@@ -2602,7 +2602,7 @@ def test_extract_ocr_tracks_prefers_english_and_unknown_metadata(monkeypatch):
         return type("Result", (), {"stdout": b""})()
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     extracted = sync.extract_ocr_tracks("video.mkv")
     assert extracted is not None
@@ -2654,7 +2654,7 @@ def test_polish_ocr_uses_polish_language_in_pgsrip(monkeypatch):
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
     monkeypatch.setattr(sync, "_pgsrip_python", lambda _movie_path: "python")
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     extracted = sync.extract_ocr_tracks("video.mkv", language="pol")
     assert extracted is not None
@@ -2666,6 +2666,116 @@ def test_polish_ocr_uses_polish_language_in_pgsrip(monkeypatch):
         assert ocr_commands[0][-1].endswith("stream-2.pl.sup")
     finally:
         extracted.cleanup()
+
+
+def test_extract_ocr_tracks_selects_tagged_polish_vobsub_without_pgs_tools(monkeypatch):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    def fake_run(command, **_kwargs):
+        assert command[0] == "ffprobe"
+        return type(
+            "Result",
+            (),
+            {
+                "stdout": json.dumps(
+                    {
+                        "streams": [
+                            {"index": 4, "codec_name": "dvd_subtitle", "tags": {"language": "pol"}},
+                            {"index": 5, "codec_name": "dvd_subtitle", "tags": {"language": "eng"}},
+                        ]
+                    }
+                )
+            },
+        )()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: "ffprobe" if name == "ffprobe" else None)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
+
+    extracted = sync.extract_ocr_tracks("video.mkv", language="pol", stream_indices={4})
+    assert extracted is not None
+    try:
+        assert extracted.sup_paths == {}
+        assert extracted.vobsub_streams == {4}
+        assert extracted.ocr_language == "pl"
+    finally:
+        extracted.cleanup()
+
+
+def test_read_ocr_references_runs_vobsub_ocr_for_selected_stream(monkeypatch):
+    import json
+    import tempfile
+
+    import napi.subtitle_sync as sync
+
+    directory = tempfile.TemporaryDirectory()
+    extracted = sync.OcrTrackBatch(directory, {}, english_streams={4}, vobsub_streams={4})
+    captured_commands = []
+
+    def fake_run(command, **_kwargs):
+        captured_commands.append(command)
+        return type(
+            "Result",
+            (),
+            {"stdout": json.dumps({"4": "1\n00:00:01,000 --> 00:00:02,000\nRecognized text\n"})},
+        )()
+
+    monkeypatch.setattr(sync, "_pgsrip_python", lambda _movie_path: "python")
+    monkeypatch.setattr(sync, "_sample_ocr_tracks", lambda *_args: {})
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
+
+    try:
+        assert sync.read_ocr_references("video.mkv", extracted_tracks=extracted) == [
+            ("embedded: OCR English stream 4", "1\n00:00:01,000 --> 00:00:02,000\nRecognized text\n")
+        ]
+        assert captured_commands[0][1:4] == ["-m", "napi.vobsub_ocr_runner", "--language"]
+        assert captured_commands[0][4] == "en"
+        assert captured_commands[0][captured_commands[0].index("--streams") + 1] == "4"
+    finally:
+        extracted.cleanup()
+
+
+def test_extract_embedded_requested_language_ocr_uses_vobsub_track(monkeypatch, tmp_path):
+    import json
+
+    import napi.subtitle_sync as sync
+
+    movie_path = tmp_path / "video.mkv"
+    target_path = tmp_path / "video.srt"
+    polish_text = "1\n00:00:01,000 --> 00:00:02,000\nPolskie napisy\n"
+    ocr_calls = []
+
+    class FakeOcrTracks:
+        def cleanup(self):
+            pass
+
+    def fake_run(command, **_kwargs):
+        assert command[0] == "ffprobe"
+        return type(
+            "Result",
+            (),
+            {
+                "stdout": json.dumps(
+                    {"streams": [{"index": 6, "codec_name": "dvd_subtitle", "tags": {"language": "pol"}}]}
+                )
+            },
+        )()
+
+    def fake_extract_tracks(_movie_path, language, stream_indices):
+        ocr_calls.append((language, stream_indices))
+        return FakeOcrTracks()
+
+    monkeypatch.setattr(sync, "find_executable", lambda name: name)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
+    monkeypatch.setattr(sync, "extract_ocr_tracks", fake_extract_tracks)
+    monkeypatch.setattr(
+        sync, "read_ocr_references", lambda *_args, **_kwargs: [("embedded: OCR stream 6", polish_text)]
+    )
+
+    assert sync.extract_embedded_subtitle_for_language(str(movie_path), "pol", str(target_path))
+    assert ocr_calls == [("pol", {6})]
+    assert target_path.read_text(encoding="utf-8-sig") == polish_text
 
 
 def test_ocr_sample_skips_clearly_non_english_tracks(monkeypatch, tmp_path):
@@ -2702,7 +2812,7 @@ def test_ocr_sample_skips_clearly_non_english_tracks(monkeypatch, tmp_path):
         return type("Result", (), {"stdout": b""})()
 
     monkeypatch.setattr(sync, "_pgsrip_python", lambda _: "python")
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
     references = sync.read_ocr_references("video.mkv", extracted_tracks=tracks)
 
     try:
@@ -2735,7 +2845,7 @@ def test_ocr_sample_failure_retains_track_for_full_ocr(monkeypatch, tmp_path):
         return type("Result", (), {"stdout": b""})()
 
     monkeypatch.setattr(sync, "_pgsrip_python", lambda _: "python")
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     try:
         references = sync.read_ocr_references("video.mkv", extracted_tracks=tracks)
@@ -2838,7 +2948,7 @@ def test_alass_audio_aligns_asr_transcript_against_movie(tmp_path, monkeypatch):
             output.write(aligned_transcript)
 
     monkeypatch.setattr(cli, "_find_alass_executable", lambda: "alass-cli.exe")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "run_interruptible", fake_run)
 
     assert cli._align_asr_transcript_to_audio(str(movie_path), transcript) == aligned_transcript
     assert len(commands) == 1
@@ -2854,7 +2964,7 @@ def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
         return type("Result", (), {"stdout": json.dumps({"streams": []})})()
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     assert sync.read_ocr_references("video.mkv") == []
 
@@ -2972,7 +3082,7 @@ def test_embedded_image_subtitles_fall_back_to_packet_timestamps(monkeypatch):
         raise subprocess.CalledProcessError(1, command, stderr=b"image subtitle")
 
     monkeypatch.setattr(sync, "find_executable", lambda name: name)
-    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "run_interruptible", fake_run)
 
     references = read_reference_subtitles("video.mkv")
 
@@ -3234,7 +3344,7 @@ def test_alass_uses_the_selected_synchronization_reference(tmp_path, monkeypatch
         return original_mkstemp(prefix=prefix, suffix=suffix, dir=dir)
 
     monkeypatch.setattr(cli, "_find_alass_executable", lambda: "alass-cli.exe")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "run_interruptible", fake_run)
     monkeypatch.setattr(cli.tempfile, "mkstemp", mkstemp)
 
     assert cli._try_alass_alignment(
@@ -3300,7 +3410,7 @@ def test_alass_noop_is_not_reported_as_a_successful_realignment(tmp_path, monkey
             output_file.write(original)
 
     monkeypatch.setattr(cli, "_find_alass_executable", lambda: "alass-cli.exe")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "run_interruptible", fake_run)
 
     assert not cli._try_alass_alignment(
         str(movie_path),
@@ -4773,19 +4883,31 @@ def test_batch_interrupt_cancels_queued_futures_and_stops_submissions(monkeypatc
         def shutdown(self, wait=True, *, cancel_futures=False):
             self.shutdown_calls.append((wait, cancel_futures))
 
+    class FakeBrowserCatalog:
+        def __init__(self):
+            self.cancel_calls = 0
+
+        def cancel(self):
+            self.cancel_calls += 1
+
     def interrupt_wait(*_args, **_kwargs):
         raise KeyboardInterrupt
 
     future = Future()
     job = cli._BatchPipelineJob("Movie.mkv", "Movie.srt", None, "Movie.srt")
     executor = FakeExecutor()
+    browser_catalog = FakeBrowserCatalog()
+    cancellations = []
     monkeypatch.setattr(cli, "wait", interrupt_wait)
+    monkeypatch.setattr(cli, "cancel_active_subprocesses", lambda: cancellations.append(True))
 
     with pytest.raises(KeyboardInterrupt):
-        cli._wait_for_batch_completion({future: (job, "download")}, (executor,))
+        cli._wait_for_batch_completion({future: (job, "download")}, (executor,), browser_catalog)
 
     assert future.cancelled()
     assert executor.shutdown_calls == [(False, True)]
+    assert cancellations == [True]
+    assert browser_catalog.cancel_calls == 1
 
 
 def test_batch_executor_context_does_not_wait_after_interrupt():

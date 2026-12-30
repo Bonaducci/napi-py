@@ -135,7 +135,7 @@ def test_browser_catalog_caches_bridge_startup_failure(monkeypatch):
             starts.append(True)
             raise CatalogError("extension not connected")
 
-        def close(self):
+        def close(self, graceful=True):
             closes.append(True)
 
     monkeypatch.setattr("napi.browser_catalog.BrowserBridge", FailedBridge)
@@ -166,3 +166,28 @@ def test_browser_bridge_closes_server_when_startup_is_interrupted(monkeypatch):
         bridge.start()
 
     assert bridge._server is None
+
+
+def test_browser_bridge_cancels_waiting_request(monkeypatch):
+    bridge = browser_bridge.BrowserBridge()
+    errors = []
+
+    def connect(_):
+        request.urlopen("{}/connected?token={}".format(bridge.base_url, bridge.token), timeout=5).read()
+        return True
+
+    def wait_for_result():
+        try:
+            bridge.request({"action": "search"}, timeout=30)
+        except CatalogError as error:
+            errors.append(str(error))
+
+    monkeypatch.setattr(browser_bridge.webbrowser, "open", connect)
+    bridge.start()
+    request_thread = threading.Thread(target=wait_for_result)
+    request_thread.start()
+    bridge.close(graceful=False)
+    request_thread.join(timeout=2)
+
+    assert not request_thread.is_alive()
+    assert errors == ["Browser bridge request cancelled"]

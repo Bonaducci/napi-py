@@ -53,6 +53,12 @@ from napi.subtitle_format import (
     normalize_legacy_italics,
     remove_download_promo_cues,
 )
+from napi.subprocess_utils import (
+    cancel_active_subprocesses,
+    check_cancellation_requested,
+    reset_subprocess_cancellation,
+    run_interruptible,
+)
 from napi.subtitle_sync import (
     OcrTrackBatch,
     append_signature,
@@ -715,8 +721,10 @@ def main(
             else:
                 src_enc, tgt_src, tmp_file = _stage_source_subtitle(source_path, use_enc=from_enc)
             if src is None and tmp_file is None:
+                check_cancellation_requested()
                 video_duration = get_video_duration(movie_path)
                 candidates = _search_catalog_candidates(movie_path, catalog_url, year, browser_catalog)
+                check_cancellation_requested()
                 if candidates and all(candidate.downloads is None for candidate in candidates):
                     log.warning(
                         "Napiprojekt did not expose download counts; using runtime closeness to rank candidates"
@@ -735,6 +743,7 @@ def main(
                         video_duration,
                     )
                 for candidate in duration_ranked_candidates:
+                    check_cancellation_requested()
                     log.log(
                         PROGRESS_LEVEL,
                         "%s | Trying catalog subtitle %s (%s downloads, %s seconds)",
@@ -746,9 +755,11 @@ def main(
                     src_enc, tgt_src, tmp_file = napi_client.download_subs(
                         candidate.movie_hash, use_enc=from_enc, lang=lang
                     )
+                    check_cancellation_requested()
                     if tmp_file is not None:
                         break
             if src_enc is not None and tmp_file is not None:
+                check_cancellation_requested()
                 _normalize_downloaded_subtitle(tmp_file, movie_path)
                 if sync_subtitles:
                     references = reference_future.result() if reference_future is not None else []
@@ -772,6 +783,7 @@ def main(
                     log.log(PROGRESS_LEVEL, "Skipping timestamp synchronization (--no-sync)")
                 if signature is not None and append_signature(tmp_file, signature):
                     log.log(PROGRESS_LEVEL, "Appended subtitle signature")
+                check_cancellation_requested()
                 subs_path = (
                     napi_client.move_subs(tmp_file, subtitles_path)
                     if subtitles_path
@@ -1053,7 +1065,7 @@ def _align_asr_transcript_to_audio(movie_path: str, transcript: str) -> str:
             command = [executable]
             if os.name == "nt" and executable.casefold().endswith((".bat", ".cmd")):
                 command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", executable]
-            subprocess.run(
+            run_interruptible(
                 command + [movie_path, reference_path, output_path],
                 check=True,
                 capture_output=True,
@@ -1128,7 +1140,7 @@ def _try_alass_alignment(
         os.unlink(output_path)
         with open(reference_path, "w", encoding="utf-8-sig", newline="\n") as reference_file:
             reference_file.write(transcript)
-        subprocess.run(
+        run_interruptible(
             command + [reference_path, subtitle_path, output_path],
             check=True,
             capture_output=True,
@@ -1311,12 +1323,17 @@ class _BatchPipelineJob:
 
 
 def _wait_for_batch_completion(
-    active: Dict[Future, Tuple[_BatchPipelineJob, str]], executors: Tuple[_InterruptibleExecutor, ...]
+    active: Dict[Future, Tuple[_BatchPipelineJob, str]],
+    executors: Tuple[_InterruptibleExecutor, ...],
+    browser_catalog: Optional[NapiprojektBrowserCatalog] = None,
 ) -> Tuple[Set[Future], Set[Future]]:
     try:
         return wait(active, return_when=FIRST_COMPLETED)
     except KeyboardInterrupt:
         logging.getLogger().warning("Ctrl+C received; cancelling queued subtitle jobs")
+        cancel_active_subprocesses()
+        if browser_catalog is not None:
+            browser_catalog.cancel()
         for future in active:
             future.cancel()
         for executor in executors:
@@ -1730,6 +1747,7 @@ def _process_batch_pipeline(
     summary: Optional[List[Tuple[str, str]]] = None,
 ) -> int:
     log = logging.getLogger()
+    reset_subprocess_cancellation()
     if (
         getattr(args, "src", None) is None
         and not getattr(args, "hash", None)
@@ -1890,6 +1908,7 @@ def _process_batch_pipeline(
                                     download_executor,
                                     interruptible_synchronization_executor,
                                 ),
+                                browser_catalog,
                             )
                             for future in completed:
                                 job, stage = active.pop(future)
@@ -2124,6 +2143,7 @@ def _log_run_summary(summary: List[Tuple[str, str]]) -> None:
 
 def cli_main():
     log = logging.getLogger()
+    reset_subprocess_cancellation()
     try:
         args = _parse_args()
         setup_logger(logging.DEBUG if args.debug else PROGRESS_LEVEL)

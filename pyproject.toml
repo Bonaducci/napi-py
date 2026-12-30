@@ -24,6 +24,7 @@ ocr = [
     "argostranslate>=1.11,<2",
     "pgsrip[rapidocr]>=0.4,<0.5",
     "typing-extensions>=4.10,<5",
+    "av<17,>=15",
 ]
 ocr-gpu = [
     "onnxruntime-directml>=1.24.4,<2; sys_platform == 'win32'",
@@ -31,6 +32,7 @@ ocr-gpu = [
     "python-bidi>=0.6",
     "rapidocr>=3.9,<3.11",
     "typing-extensions>=4.10,<5",
+    "av<17,>=15",
 ]
 whisperx = ["whisperx>=3.8.6,<4"]
 
