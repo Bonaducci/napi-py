@@ -12,7 +12,7 @@ from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExe
 from contextlib import nullcontext
 from dataclasses import dataclass
 from os import path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.error import URLError
 
 from napi import NapiPy
@@ -22,11 +22,11 @@ from napi.asr_support import (
     ASR_ENGINES,
     ASR_MODELS,
     ASR_SAMPLING_PHASES,
+    asr_video_concurrency,
     available_system_memory_gib,
     asr_reference_name,
     asr_subtitle_suffix,
     cached_asr_reference,
-    memory_limited_asr_video_concurrency,
     merge_transcripts,
     transcribe_english_reference,
 )
@@ -58,6 +58,7 @@ from napi.subprocess_utils import (
     check_cancellation_requested,
     reset_subprocess_cancellation,
     run_interruptible,
+    terminate_process_tree,
 )
 from napi.subtitle_sync import (
     OcrTrackBatch,
@@ -81,8 +82,11 @@ EXIT_SUBS_NOT_FOUND = 4
 EXIT_CODE_FAILED = 5
 MAX_PARALLEL_DOWNLOADS = 2
 MAX_PARALLEL_OCR_JOBS = 2
-MAX_PARALLEL_SYNCHRONIZATION_JOBS = 4
+MAX_PARALLEL_SYNCHRONIZATION_JOBS = 16
+MAX_PARALLEL_ASR_JOBS = 4
 MAX_OCR_PIPELINE_JOBS = MAX_PARALLEL_OCR_JOBS + 1
+BATCH_WAIT_HEARTBEAT_SECONDS = 60
+ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS = 600
 VIDEO_EXTENSIONS = {
     ".3gp",
     ".avi",
@@ -828,7 +832,9 @@ def _generate_asr_transcript(
     sample_percentage: int = 100,
     refine_asr: bool = False,
     progress_position: Optional[int] = None,
+    asr_concurrency: int = 1,
 ) -> Optional[str]:
+    concurrency_options = {"video_concurrency": asr_concurrency} if asr_concurrency > 1 else {}
     transcript = transcribe_english_reference(
         movie_path,
         engine=engine,
@@ -839,6 +845,7 @@ def _generate_asr_transcript(
         sample_percentage=sample_percentage,
         refine_asr=refine_asr,
         progress_position=progress_position,
+        **concurrency_options,
     )
     if not transcript or not parse_subtitles(transcript):
         return None
@@ -916,7 +923,11 @@ def _synchronize_subtitle_with_asr(
     refine_asr: bool = True,
     alignment_source: Optional[List[str]] = None,
     asr_progress_position: Optional[int] = None,
+    asr_concurrency: int = 1,
     allow_asr_sampling: bool = True,
+    on_asr_required: Optional[Callable[[], None]] = None,
+    skip_initial_alignment: bool = False,
+    initial_alignment: Optional[bool] = None,
     suffix: Optional[str] = None,
 ) -> Optional[bool]:
     log = logging.getLogger()
@@ -957,7 +968,7 @@ def _synchronize_subtitle_with_asr(
             on_alignment_source=alignment_source.append if alignment_source is not None else None,
         )
 
-    alignment = synchronize()
+    alignment = initial_alignment if skip_initial_alignment else synchronize()
     if refine_asr and (alignment is None or not english_subtitle_available):
         log.log(
             PROGRESS_LEVEL,
@@ -965,8 +976,6 @@ def _synchronize_subtitle_with_asr(
             _video_label(movie_path),
         )
     if english_subtitle_available and not explicit_asr_request:
-        return alignment
-    if not allow_asr_sampling:
         return alignment
     if (
         alignment is not None
@@ -983,6 +992,10 @@ def _synchronize_subtitle_with_asr(
         and asr_samples is None
     ):
         return alignment
+    if not allow_asr_sampling:
+        if on_asr_required is not None:
+            on_asr_required()
+        return alignment
     phases = list(ASR_SAMPLING_PHASES if subtitle_hints else ASR_SAMPLING_PHASES[1:])
     if subtitle_hints and asr_samples is None:
         phases[0] = "hint-all"
@@ -994,6 +1007,7 @@ def _synchronize_subtitle_with_asr(
     verified_alignment = alignment
 
     for phase in phases:
+        concurrency_options = {"asr_concurrency": asr_concurrency} if asr_concurrency > 1 else {}
         transcript = _generate_asr_transcript(
             movie_path,
             asr_engine,
@@ -1004,6 +1018,7 @@ def _synchronize_subtitle_with_asr(
             sample_percentage=100 if asr_samples is None else asr_samples,
             refine_asr=refine_asr,
             progress_position=asr_progress_position,
+            **concurrency_options,
         )
         if not transcript:
             continue
@@ -1065,11 +1080,20 @@ def _align_asr_transcript_to_audio(movie_path: str, transcript: str) -> str:
             command = [executable]
             if os.name == "nt" and executable.casefold().endswith((".bat", ".cmd")):
                 command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", executable]
+            log.log(
+                PROGRESS_LEVEL,
+                "%s | Aligning ASR reference to movie audio with alass (watching output and process activity; "
+                "idle timeout: %d minutes)",
+                _video_label(movie_path),
+                ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS // 60,
+            )
             run_interruptible(
                 command + [movie_path, reference_path, output_path],
                 check=True,
                 capture_output=True,
                 text=True,
+                watch_paths=[output_path],
+                idle_timeout=ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS,
             )
             with open(output_path, "r", encoding="utf-8-sig") as aligned_file:
                 aligned_transcript = aligned_file.read()
@@ -1140,11 +1164,19 @@ def _try_alass_alignment(
         os.unlink(output_path)
         with open(reference_path, "w", encoding="utf-8-sig", newline="\n") as reference_file:
             reference_file.write(transcript)
+        logging.getLogger().log(
+            PROGRESS_LEVEL,
+            "%s | Aligning subtitle with alass (watchdog: %d minutes without output or process activity)",
+            _video_label(movie_path),
+            ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS // 60,
+        )
         run_interruptible(
             command + [reference_path, subtitle_path, output_path],
             check=True,
             capture_output=True,
             text=True,
+            watch_paths=[output_path],
+            idle_timeout=ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS,
         )
         with open(output_path, "r", encoding="utf-8-sig") as aligned_file:
             aligned_subtitle = aligned_file.read()
@@ -1211,12 +1243,19 @@ def _process_existing_subtitle(
     asr_samples: Optional[int] = None,
     refine_asr: bool = True,
     asr_progress_position: Optional[int] = None,
+    asr_concurrency: int = 1,
+    allow_asr_sampling: bool = True,
+    skip_initial_alignment: bool = False,
+    initial_alignment: Optional[bool] = None,
+    asr_fallback: bool = False,
     suffix: Optional[str] = None,
 ) -> _SubtitleProcessResult:
     log = logging.getLogger()
     alignment_failed = False
     alignment_succeeded = False
+    alignment: Optional[bool] = None
     alignment_sources: List[str] = []
+    asr_required: List[bool] = []
     try:
         if no_sync:
             if signature is not None and announce:
@@ -1238,9 +1277,13 @@ def _process_existing_subtitle(
                     _video_details(movie_path),
                 )
             progress_message = (
-                "Rechecking synchronization for existing subtitle: %s"
-                if existing_subtitle
-                else "Synchronizing downloaded subtitle: %s"
+                "Running resource-limited ASR fallback: %s"
+                if asr_fallback
+                else (
+                    "Rechecking synchronization for existing subtitle: %s"
+                    if existing_subtitle
+                    else "Synchronizing downloaded subtitle: %s"
+                )
             )
             log.log(PROGRESS_LEVEL, progress_message, movie_path)
             if references is None:
@@ -1267,6 +1310,11 @@ def _process_existing_subtitle(
                     refine_asr=refine_asr,
                     alignment_source=alignment_sources,
                     asr_progress_position=asr_progress_position,
+                    asr_concurrency=asr_concurrency,
+                    allow_asr_sampling=allow_asr_sampling,
+                    on_asr_required=lambda: asr_required.append(True),
+                    skip_initial_alignment=skip_initial_alignment,
+                    initial_alignment=initial_alignment,
                     suffix=suffix,
                 )
                 alignment_failed = alignment is None
@@ -1286,6 +1334,8 @@ def _process_existing_subtitle(
         alignment_succeeded,
         references,
         alignment_sources[-1] if alignment_sources else None,
+        bool(asr_required),
+        alignment,
     )
 
 
@@ -1296,6 +1346,8 @@ class _SubtitleProcessResult:
     alignment_succeeded: bool = False
     references: Optional[List[Tuple[str, str]]] = None
     alignment_source: Optional[str] = None
+    asr_required: bool = False
+    alignment: Optional[bool] = None
 
 
 @dataclass
@@ -1328,7 +1380,27 @@ def _wait_for_batch_completion(
     browser_catalog: Optional[NapiprojektBrowserCatalog] = None,
 ) -> Tuple[Set[Future], Set[Future]]:
     try:
-        return wait(active, return_when=FIRST_COMPLETED)
+        completed, pending = wait(
+            active,
+            timeout=BATCH_WAIT_HEARTBEAT_SECONDS,
+            return_when=FIRST_COMPLETED,
+        )
+        if not completed:
+            waiting_on = ", ".join(
+                "{}: {} ({})".format(
+                    stage,
+                    _video_label(job.movie_path),
+                    "running" if future.running() else "queued",
+                )
+                for future, (job, stage) in active.items()
+            )
+            logging.getLogger().log(
+                PROGRESS_LEVEL,
+                "Still processing %d subtitle job(s): %s",
+                len(active),
+                waiting_on,
+            )
+        return completed, pending
     except KeyboardInterrupt:
         logging.getLogger().warning("Ctrl+C received; cancelling queued subtitle jobs")
         cancel_active_subprocesses()
@@ -1367,8 +1439,12 @@ class _InterruptibleExecutor:
             for worker in workers:
                 try:
                     if worker.is_alive():
-                        worker.terminate()
-                        worker.join(timeout=1)
+                        if worker.pid is not None:
+                            terminate_process_tree(worker.pid)
+                            worker.join(timeout=1)
+                        if worker.is_alive():
+                            worker.terminate()
+                            worker.join(timeout=1)
                         if worker.is_alive() and hasattr(worker, "kill"):
                             worker.kill()
                 except (OSError, ValueError):
@@ -1793,22 +1869,36 @@ def _process_batch_pipeline(
     exit_code = EXIT_CODE_OK
     jobs: List[_BatchPipelineJob] = []
     active: Dict[Future, Tuple[_BatchPipelineJob, str]] = {}
-    requested_synchronization_workers = min(MAX_PARALLEL_SYNCHRONIZATION_JOBS, max(1, len(video_jobs)))
-    synchronization_workers = requested_synchronization_workers
+    cpu_count = getattr(os, "process_cpu_count", None)
+    available_cpu_count = (cpu_count() if cpu_count is not None else os.cpu_count()) or 1
+    synchronization_workers = min(MAX_PARALLEL_SYNCHRONIZATION_JOBS, max(1, len(video_jobs)), available_cpu_count)
+    asr_workers = 1
+    requested_asr_workers = min(MAX_PARALLEL_ASR_JOBS, max(1, len(video_jobs)))
     if not args.no_sync:
         available_memory_gib = available_system_memory_gib()
-        synchronization_workers = memory_limited_asr_video_concurrency(
-            requested_synchronization_workers,
+        asr_workers = asr_video_concurrency(
+            requested_asr_workers,
             available_memory_gib,
         )
-        if synchronization_workers < requested_synchronization_workers:
+        log.log(
+            PROGRESS_LEVEL,
+            "Using up to %d CPU workers for subtitle matching and %d resource-limited worker(s) for ASR fallback",
+            synchronization_workers,
+            asr_workers,
+        )
+        if asr_workers == 1 and requested_asr_workers > 1:
+            log.log(
+                PROGRESS_LEVEL,
+                "Limiting concurrent ASR fallbacks to one video based on available accelerator or system memory",
+            )
+        elif asr_workers < requested_asr_workers:
             if available_memory_gib is None:
-                log.warning("Could not determine available system memory; limiting ASR synchronization to one video")
+                log.warning("Could not determine available system memory; limiting ASR fallback to one video")
             else:
                 log.log(
                     PROGRESS_LEVEL,
-                    "Limiting concurrent ASR synchronization to %d videos with %.1f GiB available system memory",
-                    synchronization_workers,
+                    "Limiting concurrent ASR fallbacks to %d videos with %.1f GiB available system memory",
+                    asr_workers,
                     available_memory_gib,
                 )
     synchronization_executor: Executor
@@ -1820,12 +1910,24 @@ def _process_batch_pipeline(
         )
     else:
         synchronization_executor = ThreadPoolExecutor(max_workers=synchronization_workers)
+    asr_executor: Executor
+    if not args.no_sync:
+        asr_executor = ProcessPoolExecutor(
+            max_workers=asr_workers,
+            initializer=setup_logger,
+            initargs=(PROGRESS_LEVEL,),
+        )
+    else:
+        asr_executor = ThreadPoolExecutor(max_workers=1)
 
     with _InterruptibleExecutor(ThreadPoolExecutor(max_workers=1)) as extraction_executor:
         with _InterruptibleExecutor(ThreadPoolExecutor(max_workers=MAX_PARALLEL_OCR_JOBS)) as ocr_executor:
             with _InterruptibleExecutor(ThreadPoolExecutor(max_workers=1)) as ocr_extraction_executor:
                 with _InterruptibleExecutor(ThreadPoolExecutor(max_workers=download_workers)) as download_executor:
-                    with _InterruptibleExecutor(synchronization_executor) as interruptible_synchronization_executor:
+                    with (
+                        _InterruptibleExecutor(synchronization_executor) as interruptible_synchronization_executor,
+                        _InterruptibleExecutor(asr_executor) as interruptible_asr_executor,
+                    ):
                         for position, (movie_path, existing_subtitle_path) in enumerate(video_jobs, start=1):
                             final_subtitle_path = (
                                 path.abspath(args.target)
@@ -1907,6 +2009,7 @@ def _process_batch_pipeline(
                                     ocr_extraction_executor,
                                     download_executor,
                                     interruptible_synchronization_executor,
+                                    interruptible_asr_executor,
                                 ),
                                 browser_catalog,
                             )
@@ -1942,13 +2045,54 @@ def _process_batch_pipeline(
                                         if job.ocr_tracks is not None:
                                             job.ocr_tracks.cleanup()
                                             job.ocr_tracks = None
-                                    elif stage == "synchronize":
+                                    elif stage in ("synchronize", "asr"):
                                         result = future.result()
+                                        if stage == "synchronize" and result.asr_required:
+                                            job.references = result.references or job.references
+                                            job.alignment_source = result.alignment_source or job.alignment_source
+                                            log.log(
+                                                PROGRESS_LEVEL,
+                                                "%s | Queuing ASR fallback in the resource-limited worker pool",
+                                                _video_label(job.movie_path),
+                                            )
+                                            asr_future = interruptible_asr_executor.submit(
+                                                _process_existing_subtitle,
+                                                job.movie_path,
+                                                job.subtitle_path,
+                                                no_sync=False,
+                                                signature=None,
+                                                language=args.lang,
+                                                ocr_concurrency=1,
+                                                references=job.references,
+                                                announce=False,
+                                                existing_subtitle=job.existing_subtitle_path is not None
+                                                and not job.retry_intermediate,
+                                                ocr_references=job.ocr_references,
+                                                defer_signature_on_alignment_failure=(
+                                                    job.existing_subtitle_path is None and args.src is None
+                                                ),
+                                                save_extracted=getattr(args, "save_extracted", False),
+                                                subdir=args.subdir,
+                                                asr_engine=getattr(args, "asr_engine", ASR_DEFAULT_ENGINE),
+                                                asr_model=getattr(args, "asr_model", ASR_DEFAULT_MODEL),
+                                                save_asr_audio=getattr(args, "save_asr_audio", False),
+                                                asr_samples=getattr(args, "asr_samples", None),
+                                                refine_asr=getattr(args, "alass_asr", True),
+                                                asr_progress_position=(job.position - 1) % max(1, asr_workers),
+                                                asr_concurrency=asr_workers,
+                                                allow_asr_sampling=True,
+                                                skip_initial_alignment=True,
+                                                initial_alignment=result.alignment,
+                                                asr_fallback=True,
+                                                suffix=args.suffix,
+                                            )
+                                            active[asr_future] = (job, "asr")
+                                            continue
                                         exit_code = max(exit_code, result.exit_code)
                                         job.alignment_succeeded = (
                                             result.exit_code == EXIT_CODE_OK and result.alignment_succeeded
                                         )
-                                        job.alignment_source = result.alignment_source
+                                        job.alignment_source = result.alignment_source or job.alignment_source
                                         if result.references is not None:
                                             job.references = result.references
                                         if (
@@ -2025,7 +2169,7 @@ def _process_batch_pipeline(
                                             job.download_code = EXIT_CODE_FAILED
                                         elif stage == "references":
                                             job.reference_failed = True
-                                        elif stage == "synchronize":
+                                        elif stage in ("synchronize", "asr"):
                                             job.alignment_succeeded = False
 
                             active_ocr_jobs = sum(stage in ("ocr_extract", "ocr") for _, stage in active.values())
@@ -2064,7 +2208,7 @@ def _process_batch_pipeline(
                                     job.movie_path,
                                     job.subtitle_path,
                                     no_sync=False,
-                                    signature=args.signature,
+                                    signature=None,
                                     language=args.lang,
                                     ocr_concurrency=1,
                                     references=job.references,
@@ -2082,7 +2226,8 @@ def _process_batch_pipeline(
                                     save_asr_audio=getattr(args, "save_asr_audio", False),
                                     asr_samples=getattr(args, "asr_samples", None),
                                     refine_asr=getattr(args, "alass_asr", True),
-                                    asr_progress_position=(job.position - 1) % max(1, synchronization_workers),
+                                    asr_progress_position=(job.position - 1) % max(1, asr_workers),
+                                    allow_asr_sampling=False,
                                     suffix=args.suffix,
                                 )
                                 active[sync_future] = (job, "synchronize")
@@ -2094,7 +2239,7 @@ def _process_batch_pipeline(
                                     or job.download_code != EXIT_CODE_OK
                                     or not job.sync_scheduled
                                     or any(
-                                        active_job is job and stage == "synchronize"
+                                        active_job is job and stage in ("synchronize", "asr")
                                         for active_job, stage in active.values()
                                     )
                                 ):

@@ -1376,6 +1376,34 @@ def test_automatic_asr_sampling_uses_every_downloaded_subtitle_hint(tmp_path, mo
     assert phases == [("hint-all", hints)]
 
 
+def test_lightweight_sync_reports_when_asr_fallback_is_needed(tmp_path, monkeypatch):
+    import napi.main as cli
+
+    subtitle_path = tmp_path / "Movie.srt"
+    subtitle_path.write_text("1\n00:00:10,000 --> 00:00:12,000\nHint text\n", encoding="utf-8")
+    asr_requests = []
+    monkeypatch.setattr(cli, "cached_asr_reference", lambda *_args: None)
+    monkeypatch.setattr(cli, "_subtitle_hint_cues", lambda _path: [(10.0, 2)])
+    monkeypatch.setattr(cli, "synchronize_subtitle_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        cli,
+        "_generate_asr_transcript",
+        lambda *_args, **_kwargs: pytest.fail("ASR must run in the resource-limited phase"),
+    )
+
+    result = cli._synchronize_subtitle_with_asr(
+        str(subtitle_path),
+        [],
+        str(tmp_path / "Movie.mkv"),
+        "pol",
+        allow_asr_sampling=False,
+        on_asr_required=lambda: asr_requests.append(True),
+    )
+
+    assert result is None
+    assert asr_requests == [True]
+
+
 def test_asr_sync_reuses_cached_reference_before_synchronization(tmp_path, monkeypatch):
     import napi.main as cli
 
@@ -1614,6 +1642,46 @@ def test_asr_video_concurrency_scales_with_available_memory(max_videos, availabl
     from napi.asr_support import memory_limited_asr_video_concurrency
 
     assert memory_limited_asr_video_concurrency(max_videos, available_memory_gib) == expected
+
+
+def test_asr_fallback_concurrency_limits_shared_cuda(monkeypatch):
+    import napi.asr_support as support
+
+    monkeypatch.setattr(support, "_cuda_details", lambda: (True, 24.0))
+
+    assert support.asr_video_concurrency(4, 64.0) == 1
+
+
+def test_asr_fallback_concurrency_uses_system_memory_without_cuda(monkeypatch):
+    import napi.asr_support as support
+
+    monkeypatch.setattr(support, "_cuda_details", lambda: (False, None))
+
+    assert support.asr_video_concurrency(4, 48.0) == 3
+    assert support.asr_video_concurrency(4, None) == 1
+
+
+def test_asr_transcript_generation_passes_video_concurrency(monkeypatch, tmp_path):
+    import napi.main as cli
+
+    captured = {}
+
+    def transcribe(_movie, **kwargs):
+        captured.update(kwargs)
+        return "1\n00:00:01,000 --> 00:00:02,000\nASR words\n"
+
+    monkeypatch.setattr(cli, "transcribe_english_reference", transcribe)
+
+    transcript = cli._generate_asr_transcript(
+        str(tmp_path / "Movie.mkv"),
+        cli.ASR_DEFAULT_ENGINE,
+        cli.ASR_DEFAULT_MODEL,
+        "uniform",
+        asr_concurrency=3,
+    )
+
+    assert transcript is not None
+    assert captured["video_concurrency"] == 3
 
 
 def test_available_system_memory_uses_available_pages(monkeypatch):
@@ -2954,6 +3022,27 @@ def test_alass_audio_aligns_asr_transcript_against_movie(tmp_path, monkeypatch):
     assert len(commands) == 1
 
 
+def test_alass_audio_alignment_idle_timeout_falls_back_to_unaligned_transcript(tmp_path, monkeypatch):
+    import subprocess
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Episode.mkv"
+    movie_path.touch()
+    transcript = "1\n00:00:20,000 --> 00:00:21,000\nASR words\n"
+    timeout_values = []
+
+    def fake_run(command, **kwargs):
+        timeout_values.append(kwargs["idle_timeout"])
+        raise subprocess.TimeoutExpired(command, kwargs["idle_timeout"])
+
+    monkeypatch.setattr(cli, "_find_alass_executable", lambda: "alass-cli.exe")
+    monkeypatch.setattr(cli, "run_interruptible", fake_run)
+
+    assert cli._align_asr_transcript_to_audio(str(movie_path), transcript) == transcript
+    assert timeout_values == [cli.ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS]
+
+
 def test_ocr_without_pgs_tracks_skips_extraction(monkeypatch):
     import json
 
@@ -3329,9 +3418,11 @@ def test_alass_uses_the_selected_synchronization_reference(tmp_path, monkeypatch
     ocr_reference = "1\n00:00:05,000 --> 00:00:06,000\nOCR English\n"
     commands = []
     reference_texts = []
+    timeout_values = []
 
     def fake_run(command, **kwargs):
         commands.append(command)
+        timeout_values.append(kwargs["idle_timeout"])
         with open(command[1], encoding="utf-8-sig") as reference_file:
             reference_texts.append(reference_file.read())
         with open(command[-1], "w", encoding="utf-8") as aligned_file:
@@ -3379,6 +3470,7 @@ def test_alass_uses_the_selected_synchronization_reference(tmp_path, monkeypatch
     )
     assert reference in reference_texts[2]
     assert not cli._try_alass_alignment(str(movie_path), str(subtitle_path), None)
+    assert timeout_values == [cli.ALASS_AUDIO_ALIGNMENT_IDLE_TIMEOUT_SECONDS] * 3
 
 
 def test_find_alass_executable_checks_repo_local_tools_directory(tmp_path, monkeypatch):
@@ -4908,6 +5000,99 @@ def test_batch_interrupt_cancels_queued_futures_and_stops_submissions(monkeypatc
     assert executor.shutdown_calls == [(False, True)]
     assert cancellations == [True]
     assert browser_catalog.cancel_calls == 1
+
+
+def test_batch_wait_reports_active_stages_after_heartbeat(monkeypatch, caplog):
+    from concurrent.futures import Future
+
+    import napi.main as cli
+    from napi.logging_utils import PROGRESS_LEVEL
+
+    class FakeExecutor:
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            pass
+
+    future = Future()
+    job = cli._BatchPipelineJob("Movie.mkv", "Movie.srt", None, "Movie.srt")
+    monkeypatch.setattr(cli, "wait", lambda *_args, **_kwargs: (set(), set()))
+    caplog.set_level(PROGRESS_LEVEL)
+
+    completed, pending = cli._wait_for_batch_completion(
+        {future: (job, "synchronize")},
+        (FakeExecutor(),),
+    )
+
+    assert not completed
+    assert not pending
+    assert "Still processing 1 subtitle job(s): synchronize: Movie (queued)" in caplog.text
+
+
+def test_batch_schedules_asr_fallback_on_its_separate_executor(tmp_path, monkeypatch):
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+
+    import napi.main as cli
+
+    movie_path = tmp_path / "Movie.mkv"
+    movie_path.touch()
+    retry_path = tmp_path / "Movie.unverified.srt"
+    retry_path.write_text("subtitle", encoding="utf-8")
+    calls = []
+
+    def fake_process(_movie, _subtitle, **kwargs):
+        calls.append(kwargs)
+        if not kwargs["allow_asr_sampling"]:
+            return cli._SubtitleProcessResult(
+                cli.EXIT_CODE_OK,
+                alignment_failed=True,
+                references=[],
+                asr_required=True,
+            )
+        assert kwargs["skip_initial_alignment"]
+        assert kwargs["asr_fallback"]
+        return cli._SubtitleProcessResult(
+            cli.EXIT_CODE_OK,
+            alignment_succeeded=True,
+            references=[],
+            alignment=True,
+        )
+
+    monkeypatch.setattr(cli, "ThreadPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(cli, "asr_video_concurrency", lambda *_args: 1)
+    monkeypatch.setattr(cli, "available_system_memory_gib", lambda: 32.0)
+    monkeypatch.setattr(cli, "extract_embedded_subtitle_for_language", lambda *_args: False)
+    monkeypatch.setattr(cli, "read_reference_subtitles", lambda *_args: [])
+    monkeypatch.setattr(cli, "_process_existing_subtitle", fake_process)
+    args = argparse.Namespace(
+        target=None,
+        no_sync=False,
+        update=True,
+        subdir=False,
+        suffix=None,
+        save_extracted=False,
+        signature=None,
+        lang="pol",
+        src=None,
+        hash="provided",
+        catalog_url=None,
+        year=None,
+        from_enc=None,
+        alass=False,
+        fix_durations=False,
+        asr_engine=cli.ASR_DEFAULT_ENGINE,
+        asr_model=cli.ASR_DEFAULT_MODEL,
+        save_asr_audio=False,
+        asr_samples=None,
+        alass_asr=True,
+    )
+
+    summary = []
+    exit_code = cli._process_batch_pipeline([(str(movie_path), str(retry_path))], args, None, summary)
+
+    assert exit_code == cli.EXIT_CODE_OK
+    assert [call["allow_asr_sampling"] for call in calls] == [False, True]
+    assert summary == [("VERIFIED", str(movie_path.with_suffix(".srt")))]
 
 
 def test_batch_executor_context_does_not_wait_after_interrupt():

@@ -108,6 +108,15 @@ def memory_limited_asr_video_concurrency(max_videos: int, available_memory_gib: 
     return min(max_videos, max(1, int(available_memory_gib // ASR_MEMORY_PER_CONCURRENT_VIDEO_GIB)))
 
 
+def asr_video_concurrency(max_videos: int, available_memory_gib: Optional[float]) -> int:
+    if max_videos <= 1:
+        return 1
+    cuda_available, _ = _cuda_details()
+    if cuda_available:
+        return 1
+    return memory_limited_asr_video_concurrency(max_videos, available_memory_gib)
+
+
 def _audio_stream(movie_path: str, ffprobe: str) -> Optional[Tuple[int, Optional[str], float, str]]:
     probe = subprocess.run(
         [
@@ -460,6 +469,7 @@ def transcribe_english_reference(
     sample_percentage: int = 100,
     refine_asr: bool = False,
     progress_position: Optional[int] = None,
+    video_concurrency: int = 1,
 ) -> Optional[str]:
     prefix = _video_log_prefix(movie_path)
     if not 1 <= sample_percentage <= 100:
@@ -543,7 +553,13 @@ def transcribe_english_reference(
             workers = 1
         process_cpu_count = getattr(os, "process_cpu_count", None)
         cpu_count = process_cpu_count() if process_cpu_count is not None else os.cpu_count()
-        threads = max(1, min(ASR_MAX_THREADS, (cpu_count or os.cpu_count() or 1) // workers))
+        threads = max(
+            1,
+            min(
+                ASR_MAX_THREADS,
+                (cpu_count or os.cpu_count() or 1) // (workers * max(1, video_concurrency)),
+            ),
+        )
         device = "cuda" if cuda_available else "cpu"
         compute_type = "float16" if cuda_available else ("int8" if engine == "stable-ts-fw" else "float32")
         batch_size = _gpu_batch_size(model, free_vram, workers) if cuda_available else 8
